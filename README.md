@@ -1,5 +1,7 @@
 # Transformer ベース NLP 実装
 
+> English summary: [README.en.md](README.en.md)
+
 PyTorch を使って Transformer アーキテクチャをゼロから実装した NLP 学習プロジェクトです。  
 GPT・BERT・Seq2Seq という NLP の主要 3 系統を 1 つのリポジトリで学べます。
 
