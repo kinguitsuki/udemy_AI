@@ -20,6 +20,7 @@ For differences from the papers (what is not done), see [section 8 of the implem
 | Paper | arXiv | Implementation | Test of the paper's claim |
 |---|---|---|---|
 | Su et al., *RoFormer: Enhanced Transformer with Rotary Position Embedding* (2021-04) | [2104.09864](https://arxiv.org/abs/2104.09864) | `papers/rope.py` | The Q·K dot product depends only on the position "difference". Vector length is unchanged because it is a rotation |
+| Ichikawa et al., *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation* (ACL 2026) | arXiv version not checked ([ACL Anthology](https://aclanthology.org/2026.acl-long.1778/)) | `papers/photon.py` | Causality, chunk boundaries, HierGen generation matches teacher forcing, RecGen matches HierGen when the top-level inputs agree, measured KV = formula (`tests/test_photon.py`). Small-scale comparison: [photon_reproduction.md](photon_reproduction.md) |
 | Zhang & Sennrich, *Root Mean Square Layer Normalization* (2019-10) | [1910.07467](https://arxiv.org/abs/1910.07467) | `papers/rmsnorm.py` | Output matches the formula. The output RMS is 1 |
 | Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models* (2021-06) | [2106.09685](https://arxiv.org/abs/2106.09685) | `papers/lora.py` | Output before training matches the original (B=0). The trainable parameters number r·(d_in+d_out). Output is unchanged after `merge()` |
 

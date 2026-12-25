@@ -61,11 +61,12 @@ python generate.py --task summarization --checkpoint checkpoints/seq2seq.pt \
 
 ## 論文実装(`papers/`)
 
-Transformer 本体に加えて、論文 3 本を小さく実装し、論文が主張する性質をテストで確かめています。詳細と対応表は [docs/papers.md](docs/papers.md)。
+Transformer 本体に加えて、論文 4 本を小さく実装し、論文が主張する性質をテストで確かめています。詳細と対応表は [docs/papers.md](docs/papers.md)。
 
 | 実装 | 論文 | 確かめた性質 |
 |---|---|---|
 | `papers/rope.py` | RoFormer(RoPE) | 内積が相対位置だけで決まる |
+| `papers/photon.py` | PHOTON(Ichikawa et al., ACL 2026)の小規模な再現 + Block Transformer・通常の Transformer との比較 | 因果性、生成と教師強制の一致(HierGen)、KV の実測 = 理論式。比較結果は [docs/photon_reproduction.md](docs/photon_reproduction.md) |
 | `papers/rmsnorm.py` | RMSNorm | 出力の RMS が 1 |
 | `papers/lora.py` | LoRA | 学習前は元と同じ出力。学習するのは少数のパラメータだけ |
 

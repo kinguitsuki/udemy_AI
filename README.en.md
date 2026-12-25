@@ -61,11 +61,12 @@ Input and output shapes, the parameter breakdown, attention weights, RoPE rotati
 
 ## Paper Implementations (`papers/`)
 
-In addition to the core Transformer, three papers are implemented at small scale, and the properties each paper claims are checked by tests. For details and the mapping table, see [docs/en/papers.md](docs/en/papers.md).
+In addition to the core Transformer, four papers are implemented at small scale, and the properties each paper claims are checked by tests. For details and the mapping table, see [docs/en/papers.md](docs/en/papers.md).
 
 | Implementation | Paper | Property checked |
 |---|---|---|
 | `papers/rope.py` | RoFormer (RoPE) | The dot product is determined only by relative position |
+| `papers/photon.py` | Small-scale reproduction of PHOTON (Ichikawa et al., ACL 2026) + comparison with Block Transformer and a vanilla Transformer | Causality, generation matching teacher forcing (HierGen), measured KV = formula. Results: [docs/en/photon_reproduction.md](docs/en/photon_reproduction.md) |
 | `papers/rmsnorm.py` | RMSNorm | The RMS of the output is 1 |
 | `papers/lora.py` | LoRA | Same output as the original before training. Only a small number of parameters are trained |
 
