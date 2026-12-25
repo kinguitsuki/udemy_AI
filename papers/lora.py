@@ -25,7 +25,9 @@ class LoRALinear(nn.Module):
         self.A = nn.Parameter(torch.empty(r, base.in_features))
         self.B = nn.Parameter(torch.zeros(base.out_features, r))   # ゼロ初期化
         nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
-        self.merged = False
+        # buffer にして state_dict に含める。含めないと、merge 後に保存 → 再読込したとき
+        # 「未 merge」に戻り、足し込み済みの重みへ更新量をもう一度足してしまう
+        self.register_buffer("merged", torch.tensor(False))
 
     def forward(self, x: Tensor) -> Tensor:
         out = self.base(x)
@@ -38,7 +40,7 @@ class LoRALinear(nn.Module):
         """学習後、更新量を元の重みに足し込む(推論時に余計な計算をしなくて済む)。"""
         if not self.merged:
             self.base.weight += (self.B @ self.A) * self.scale
-            self.merged = True
+            self.merged.fill_(True)
 
     def trainable_parameters(self) -> int:
         return self.A.numel() + self.B.numel()

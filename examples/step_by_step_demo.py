@@ -1,4 +1,4 @@
-"""
+r"""
 examples/step_by_step_demo.py
 ─────────────────────────────
 Transformer の内部処理を 1 ステップずつ実行し、
@@ -23,6 +23,9 @@ import math
 # ── プロジェクトルートを sys.path に追加（他モジュールをインポートできるようにする）
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+
+# 出力をファイルへ流すと、Windows では cp932 になり「—」などで落ちる。書けない文字は ? にして続ける
+sys.stdout.reconfigure(errors="replace")
 
 import torch
 import torch.nn as nn
@@ -141,8 +144,9 @@ show_tensor("  スケール前", emb_out)
 show_tensor("  スケール後", emb_scaled)
 print()
 print("  【なぜスケーリングするか】")
-print(f"  Embedding の重みは N(0, 1/√{d_model}) 程度に初期化される。")
-print(f"  Positional Encoding（[-1, 1] の範囲）と振幅を揃えるために √{d_model} 倍する。")
+print(f"  原論文 Section 3.4 に合わせて √{d_model} 倍する。")
+print(f"  nn.Embedding の既定の初期値は N(0, 1) なので、掛けると標準偏差は約 {scale:.1f}。")
+print("  Positional Encoding（RMS 約 0.71）より大きい。両者の大きさが揃うわけではない。")
 
 step("2.3  バッチ処理（複数テキストを同時に処理）")
 texts_batch = [
@@ -456,7 +460,8 @@ print("""
 from models.gpt import GPT
 
 gpt = GPT(vocab_size=tokenizer.vocab_size, d_model=64, num_heads=4, num_layers=2, d_ff=256)
-input_ids = torch.tensor([[1, 5, 8, 12, 15]])  # (batch=1, seq=5)
+# ID は tokenizer.encode で作る（手で書いた ID は、語彙サイズを超えると IndexError になる）
+input_ids = torch.tensor([tokenizer.encode("the quick brown fox", add_bos=True)])  # (batch=1, seq=5)
 
 step("7.1  入力 → Embedding")
 show_tensor("  input_ids", input_ids)
@@ -597,9 +602,11 @@ summarizer = Seq2SeqSummarizer(
 )
 
 # サンプルデータ
-src       = torch.tensor([[5, 8, 12, 15, 20, 0, 0, 0]])   # 原文（パディング含む）
-tgt_input = torch.tensor([[1, 8, 12, 15]])                  # [BOS, s1, s2, s3]
-tgt_target= torch.tensor([[8, 12, 15, 2]])                  # [s1, s2, s3, EOS]
+src_ids, _ = tokenizer.pad(tokenizer.encode("machine learning is fun fox"), max_length=8)
+tgt_full   = tokenizer.encode("machine learning fun", add_bos=True, add_eos=True)
+src        = torch.tensor([src_ids])          # 原文（5 トークン + パディング 3 個）
+tgt_input  = torch.tensor([tgt_full[:-1]])    # [BOS, s1, s2, s3]
+tgt_target = torch.tensor([tgt_full[1:]])     # [s1, s2, s3, EOS]
 
 step("9.1  入力の確認")
 show_tensor("  src（原文）", src)
@@ -666,10 +673,10 @@ print("""
 """)
 
 gpt.eval()
-prompt_ids = torch.tensor([[1, 5]])  # [BOS, "the"]
+prompt_ids = torch.tensor([tokenizer.encode("the", add_bos=True)])  # [BOS, "the"]
 
 step("10.1  各ステップの詳細ログ")
-print(f"  プロンプト: {prompt_ids[0].tolist()} = [BOS, 5]")
+print(f"  プロンプト: {prompt_ids[0].tolist()} = [BOS, 'the']")
 generated = prompt_ids.clone()
 
 for t in range(4):
@@ -733,8 +740,10 @@ optimizer = AdamW(tiny_gpt.parameters(), lr=1e-3)
 criterion = nn.CrossEntropyLoss(ignore_index=0)
 
 # ダミーバッチ
-batch_input  = torch.tensor([[1, 5, 8, 12], [1, 8, 15, 20]])  # (batch=2, seq=4)
-batch_target = torch.tensor([[5, 8, 12, 2], [8, 15, 20, 2]])  # (batch=2, seq=4)
+batch_ids    = torch.tensor([tokenizer.encode(t, add_bos=True, add_eos=True)
+                             for t in ("the quick fox", "machine learning fun")])  # (batch=2, 5)
+batch_input  = batch_ids[:, :-1]  # (batch=2, seq=4)
+batch_target = batch_ids[:, 1:]   # (batch=2, seq=4)
 
 step("11.1  フォワードパスと損失計算")
 optimizer.zero_grad()                              # ① 勾配リセット
@@ -745,7 +754,7 @@ print(f"  ← (batch=2, seq=4, vocab={tokenizer.vocab_size})")
 
 loss_before = criterion(
     logits_train.view(-1, tokenizer.vocab_size),   # (8, vocab)
-    batch_target.view(-1)                           # (8,)
+    batch_target.reshape(-1)                        # (8,)
 )
 print(f"\n  loss（学習前）: {loss_before.item():.4f}")
 print(f"  理論的な初期値: log(vocab_size) = log({tokenizer.vocab_size}) ≈ {math.log(tokenizer.vocab_size):.4f}")
@@ -773,7 +782,7 @@ with torch.no_grad():
     logits_after = tiny_gpt(batch_input)
     loss_after   = criterion(
         logits_after.view(-1, tokenizer.vocab_size),
-        batch_target.view(-1)
+        batch_target.reshape(-1)
     )
 print(f"  更新前 loss: {loss_before.item():.6f}")
 print(f"  更新後 loss: {loss_after.item():.6f}")

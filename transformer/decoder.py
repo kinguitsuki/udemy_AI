@@ -139,7 +139,7 @@ class Decoder(nn.Module):
         self.layers       = nn.ModuleList([
             DecoderLayer(d_model, num_heads, d_ff, dropout) for _ in range(num_layers)
         ])
-        # Encoder と同様に埋め込みのスケールを合わせる
+        # Encoder と同じく √d_model を掛ける（大きさの関係は encoder.py のコメントを参照）
         self.scale = d_model ** 0.5
 
     def forward(self, tgt: Tensor, memory: Tensor, tgt_mask: Tensor = None, src_mask: Tensor = None) -> Tensor:

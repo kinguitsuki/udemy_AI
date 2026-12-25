@@ -64,3 +64,37 @@ def test_gpt_can_overfit_a_tiny_sequence():
         first = loss.item() if step == 0 else first
         last = loss.item()
     assert last < first * 0.1
+
+
+def test_attention_matches_pytorch_reference():
+    """√d_k で割る式どおりか、PyTorch 付属の実装と比べる。"""
+    torch.manual_seed(0)
+    q, k, v = torch.randn(2, 4, 5, 8), torch.randn(2, 4, 6, 8), torch.randn(2, 4, 6, 8)
+    mask = torch.rand(2, 1, 5, 6) > 0.3
+    mask[..., 0] = True                                                # 全マスク行は別のテストで見る
+    out, _ = ScaledDotProductAttention(dropout=0.0)(q, k, v, mask)
+    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    assert torch.allclose(out, expected, atol=1e-5)
+
+
+def test_fully_masked_row_gives_zero_and_finite_gradients():
+    """見てよい位置が 1 つも無い行は重み 0。NaN を出さず、勾配にも NaN を流さない。"""
+    torch.manual_seed(0)
+    x = torch.randn(2, 1, 3, 4, requires_grad=True)
+    mask = torch.ones(2, 1, 1, 3, dtype=torch.bool)
+    mask[1] = False                                                    # 2 行目のサンプルは全部 PAD
+    out, w = ScaledDotProductAttention(dropout=0.0)(x, x, x, mask)
+    assert torch.allclose(w[0].sum(-1), torch.ones(1, 3), atol=1e-5)   # 普通の行は従来どおり
+    assert torch.all(w[1] == 0) and torch.all(out[1] == 0)
+    out.sum().backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_gpt_weight_tying_survives_an_optimizer_step():
+    torch.manual_seed(0)
+    model = GPT(vocab_size=30, d_model=16, num_heads=2, num_layers=1, d_ff=32)
+    assert model.output_head.weight is model.token_embedding.weight
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    model(torch.tensor([[1, 5, 6]])).sum().backward()
+    opt.step()
+    assert torch.equal(model.output_head.weight, model.token_embedding.weight)

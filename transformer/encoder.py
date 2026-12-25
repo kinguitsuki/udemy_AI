@@ -162,11 +162,14 @@ class Encoder(nn.Module):
             EncoderLayer(d_model, num_heads, d_ff, dropout) for _ in range(num_layers)
         ])
         # 埋め込みスケーリング係数: √d_model
-        # 【なぜスケーリングするのか?】
-        # Embedding の重みは通常 N(0,1) 付近で初期化されるため、
-        # d_model が大きいと Positional Encoding（[-1, 1] の範囲）より
-        # 埋め込みの絶対値が小さくなりすぎる。
-        # √d_model で掛けることで両者のスケールを合わせる（原論文 Section 3.4）。
+        # 原論文 Section 3.4 に合わせて掛けている（論文は理由を書いていない）。
+        # 【PE との大きさの関係は、Embedding の初期化で変わる】
+        # Positional Encoding の RMS は 1/√2 ≈ 0.71。d_model=128 (√d_model ≈ 11.3) のとき:
+        #   - nn.Embedding の既定 N(0, 1)（BERTClassifier はこれ）
+        #       → 掛けると標準偏差 ≈ 11.3。PE よりずっと大きく、「揃う」わけではない
+        #   - Xavier 一様分布（Transformer = Seq2Seq はこれで上書き）
+        #       → 標準偏差 √(2/(vocab+d_model)) が小さいので、掛けると PE に近い大きさになる
+        #         （vocab=128 なら 0.088 → 1.0）
         self.scale = d_model ** 0.5
 
     def forward(self, src: Tensor, mask: Tensor = None) -> Tensor:

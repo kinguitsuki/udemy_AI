@@ -1,3 +1,5 @@
+🌐 [English](en/onboarding.md) | **日本語**
+
 # 新人向け オンボーディングガイド
 ## Transformer NLP 実装プロジェクトへようこそ
 
@@ -249,19 +251,23 @@ python train.py --task generation --epochs 20 --save_path checkpoints/gpt.pt
 ```
 Using device: cpu                    ← CPU を使っている（GPU なし）
 Task: generation                     ← テキスト生成タスク
-Vocab size: 215                      ← 215 種類の単語を知っている
-Dataset size: 15                     ← 15 文で学習する
-Total parameters: 1,234,567          ← モデルの「調整できる数字」の数
-Epoch  1/20 | Loss: 5.2134 | LR: ...  ← 1回目の練習結果
-Epoch  2/20 | Loss: 4.8901 | LR: ...  ← 2回目（Loss が下がっている = 上達）
+Vocab size: 115                      ← 115 種類の単語・記号を知っている
+Dataset size: 15 (train: 12, val: 3) ← 12 文で学習し、3 文は確認用に取っておく
+Total parameters: 411,520            ← モデルの「調整できる数字」の数
+Epoch 1/20 | Loss: 4.7375 | Val Loss: 4.7834 | LR: ...   ← 1回目の練習結果
+Epoch 2/20 | Loss: 4.6809 | Val Loss: 4.7739 | LR: ...   ← 2回目（Loss が下がっている）
 ...
-Epoch 20/20 | Loss: 2.1234 | LR: ...  ← 20回目
+Epoch 20/20 | Loss: 4.3712 | Val Loss: 4.7255 | LR: ...  ← 20回目
 Checkpoint saved to: checkpoints/gpt.pt  ← 保存完了
 ```
 
+実測値（CPU, PyTorch 2.16, `--seed 42`）。環境やバージョンが違うと、値は少し変わります。  
+この設定（学習率は既定の 1e-4）では、20 回では Loss はまだ少ししか下がりません。`--lr 1e-3` にすると速く下がります。
+
 > **Loss（損失）とは?**  
 > 「どれだけ間違えたか」を表す数字。**小さいほど良い**。  
-> 完璧に予測できれば 0 になる。ランダムな予測だと `log(語彙数) ≈ 5.4` になる。
+> 完璧に予測できれば 0 になる。ランダムな予測だと `log(語彙数) = log(115) ≈ 4.7` になる。  
+> **Val Loss** は、学習に使っていない文での Loss。Loss だけが下がって Val Loss が上がるときは、丸暗記（過学習）している。
 
 ### Step 3: 学習したモデルで文章を生成してみる
 
@@ -272,13 +278,15 @@ python generate.py \
   --text "the quick brown fox"
 ```
 
-**出力例:**
+**出力例（説明用の例示。実測ではありません）:**
 
 ```
 Input: the quick brown fox
 --------------------------------------------------
 Generated: the quick brown fox jumps over the lazy dog
 ```
+
+付属データは 15 文だけなので、実際には意味の通らない文や、すぐ終わる文になることが多いです。
 
 ### Step 4: 感情分析も試してみる
 
@@ -291,7 +299,7 @@ python generate.py --task sentiment --checkpoint checkpoints/bert.pt \
   --text "this movie was absolutely wonderful"
 ```
 
-**出力例:**
+**出力例（説明用の例示。実測ではありません）:**
 
 ```
 Sentiment: Positive (confidence: 87.32%)
@@ -667,7 +675,7 @@ A: `train.py` が保存する内容:
         'encoder.layers.0.self_attn.W_q.weight': tensor(...),
         # ... 全パラメータ分
     },
-    'tokenizer': b'...',  # トークナイザをバイト列に変換したもの
+    'tokenizer': {'token2id': {'<PAD>': 0, '<BOS>': 1, ...}},  # 語彙の辞書
     'args': {  # 学習時のハイパーパラメータ
         'task': 'generation',
         'd_model': 128,
@@ -863,7 +871,7 @@ loss = criterion(
     target_ids.view(-1)                 # (4,)
 )
 print("Loss:", loss.item())
-# → 学習前なのでランダム予測に近い値（~ log(vocab_size) ≈ 3〜5）が出る
+# → 学習前なのでランダム予測に近い値（log(vocab_size) = log(12) ≈ 2.5 前後）が出る
 ```
 
 </details>

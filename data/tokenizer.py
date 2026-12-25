@@ -25,12 +25,16 @@ NLP パイプラインの最初のステップ。
 """
 
 import re
+import unicodedata
 from collections import Counter
 
 
 class SimpleTokenizer:
     """
     英語テキスト向けの単語レベルトークナイザ。
+
+    英語以外の文字も落とさないが、日本語のように空白で区切らない言語は、
+    ひと続きの文字列が 1 トークンになる(単語には分かれない)。
 
     パイプライン:
         テキスト
@@ -42,7 +46,7 @@ class SimpleTokenizer:
 
     # 特殊トークンとその固定 ID
     # 【ID を固定する理由】
-    # トークナイザを pickle して保存・復元したり、チェックポイントをまたいで使う場合に
+    # 語彙を保存・復元したり、チェックポイントをまたいで使う場合に
     # 特殊トークンの ID が変わると学習済みの重みが正しく機能しなくなる。
     # 特殊トークンを固定 ID として予約することで互換性を保つ。
     SPECIAL_TOKENS = {
@@ -67,20 +71,23 @@ class SimpleTokenizer:
         self.vocab_size = len(self.token2id)
 
     def _tokenize(self, text: str) -> list[str]:
-        """
+        r"""
         テキストをトークンのリストに変換する（語彙化の前処理）。
 
         処理内容:
             1. 小文字化: "Hello" と "hello" を同じトークンとして扱う
                （語彙サイズを削減し、大文字・小文字の違いを無視する）
-            2. 正規表現で分割:
-               [a-z]+   英小文字の連続 → 単語として認識
-               [0-9]+   数字の連続 → 数字トークン
-               [^\w\s]  単語文字でも空白でもない文字 → 句読点・記号
+            2. Unicode 正規化（NFC）: 「e + 結合アクセント」と「é」を同じ文字に揃える
+            3. 正規表現で分割:
+               [^\W\d_]+  文字の連続（é や日本語も含む） → 単語として認識
+               \d+        数字の連続 → 数字トークン
+               [^\w\s]|_ 単語文字でも空白でもない文字、または _ → 句読点・記号
+            空白以外の文字は、どれも捨てない。
 
         例:
             "Hello, world!" → ["hello", ",", "world", "!"]
             "It's great."   → ["it", "'", "s", "great", "."]
+            "café_1"        → ["café", "_", "1"]
 
         Args:
             text: 入力テキスト文字列
@@ -88,9 +95,9 @@ class SimpleTokenizer:
         Returns:
             トークンのリスト（特殊トークン含まず）
         """
-        text = text.lower()
-        # 英小文字列 / 数字列 / 非単語非空白文字（記号・句読点）のいずれかにマッチ
-        tokens = re.findall(r"[a-z]+|[0-9]+|[^\w\s]", text)
+        text = unicodedata.normalize('NFC', text.lower())
+        # 文字列 / 数字列 / 非単語非空白文字（記号・句読点）と _ のいずれかにマッチ
+        tokens = re.findall(r"[^\W\d_]+|\d+|[^\w\s]|_", text)
         return tokens
 
     def build_vocab(self, texts: list[str], min_freq: int = 1) -> None:
@@ -125,6 +132,34 @@ class SimpleTokenizer:
                 self.id2token[idx] = token
 
         self.vocab_size = len(self.token2id)
+
+    def to_dict(self) -> dict:
+        """
+        保存用に、語彙を普通の辞書にして返す（JSON にもできる）。
+
+        トークナイザを pickle すると、読み込み時に任意のコードを実行できてしまう。
+        文字列と整数だけの辞書なら、torch.load(weights_only=True) で安全に読める。
+        """
+        return {'token2id': dict(self.token2id)}
+
+    @classmethod
+    def from_dict(cls, state: dict) -> 'SimpleTokenizer':
+        """
+        to_dict() の辞書からトークナイザを復元する。
+
+        Raises:
+            ValueError: 特殊トークンの ID が違う、または ID が 0 からの連番でないとき
+        """
+        token2id = dict(state['token2id'])
+        if any(token2id.get(t) != i for t, i in cls.SPECIAL_TOKENS.items()):
+            raise ValueError("語彙の特殊トークンの ID が、この版と一致しません")
+        if sorted(token2id.values()) != list(range(len(token2id))):
+            raise ValueError("語彙の ID が 0 からの連番になっていません")
+        tokenizer = cls()
+        tokenizer.token2id = token2id
+        tokenizer.id2token = {i: t for t, i in token2id.items()}
+        tokenizer.vocab_size = len(token2id)
+        return tokenizer
 
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False,
                add_cls: bool = False, max_length: int = None) -> list[int]:

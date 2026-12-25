@@ -1,3 +1,5 @@
+🌐 [English](en/tutorial.md) | **日本語**
+
 # Transformer NLP 実装 チュートリアル・学習ガイド
 
 ## 1. 環境セットアップ
@@ -92,20 +94,28 @@ python train.py \
 ```
 Using device: cpu
 Task: generation
-Vocab size: 215
-Dataset size: 15
-Total parameters: 1,234,567
-Epoch 1/20 | Loss: 5.2134 | LR: 0.001000
-Epoch 2/20 | Loss: 4.8901 | LR: 0.000975
+Vocab size: 115
+Dataset size: 15 (train: 12, val: 3)
+Total parameters: 411,520
+Epoch 1/20 | Loss: 4.7134 | Val Loss: 4.7517 | LR: 0.000994
+Epoch 2/20 | Loss: 4.3834 | Val Loss: 4.7333 | LR: 0.000976
 ...
-Epoch 20/20 | Loss: 2.1234 | LR: 0.000050
+Epoch 20/20 | Loss: 2.9395 | Val Loss: 4.9096 | LR: 0.000000
 Checkpoint saved to: checkpoints/gpt.pt
 ```
 
+実測値（CPU, PyTorch 2.16, `--seed 42`）。環境やバージョンが違うと、値は少し変わります。
+
 **Loss の見方:**
-- 初期: `log(vocab_size)` 付近が自然（ランダムと同じ）
-- 学習後: 2.0〜3.0 まで下がれば学習が効いている
-- 1.0 以下: 過学習の可能性（サンプルデータが少ないため）
+- 初期: `log(vocab_size)` 付近が自然（ランダムと同じ。ここでは log(115) ≈ 4.74）
+- `Loss`（学習に使った文）が下がる: 学習の配線は動いている。「いくつまで下がれば良い」という決まった値は無い
+- `Val Loss`（学習に使っていない文）が上がり始める: 過学習。上の例では 2 エポック目が最小で、その後は上がっている
+  （付属データが 15 文しかないため。使える文章を作るには、データが足りない）
+
+**再現性と検証用データ:**
+- `--seed`（既定 42）: 初期値・分割・シャッフル・Dropout の乱数を固定する。同じ条件なら同じ Loss になる
+  （CPU で確認。GPU では未確認）
+- `--val_ratio`（既定 0.2）: 検証用に取り分ける割合。`0` にすると全データで学習し、Val Loss は出ない
 
 ### 推論（テキスト生成）
 
@@ -120,7 +130,7 @@ python generate.py \
   --top_p 0.9
 ```
 
-出力例：
+出力例（説明用の例示。実測ではありません。付属データだけでは、意味の通らない文になることが多いです）：
 
 ```
 Input: the quick brown fox
@@ -132,16 +142,18 @@ Generated: the quick brown fox jumps over the lazy dog in the forest
 
 | パラメータ | 説明 | 低い値 | 高い値 | 推奨値 |
 |-----------|------|--------|--------|--------|
-| `temperature` | 確率分布のシャープさ | 確実・単調 | 多様・無秩序 | 0.7〜1.2 |
+| `temperature` | 確率分布のシャープさ（0 は常に最大確率のトークン） | 確実・単調 | 多様・無秩序 | 0.7〜1.2 |
 | `top_k` | 候補数の上限 | 保守的 | 多様 | 20〜100 |
 | `top_p` | 累積確率の閾値 | 少ない候補 | 多くの候補 | 0.85〜0.95 |
+
+推奨値は一般的な目安で、このリポジトリでは検証していません。
 
 **実験してみよう:**
 
 ```bash
-# 決定論的な生成（temperature=0.1 で毎回ほぼ同じ出力）
+# 決定論的な生成（temperature=0 で毎回同じ出力。0.1 ならほぼ同じ出力）
 python generate.py --task generation --checkpoint checkpoints/gpt.pt \
-  --text "the quick" --temperature 0.1
+  --text "the quick" --temperature 0
 
 # 多様な生成（temperature=1.5 で毎回異なる出力）
 python generate.py --task generation --checkpoint checkpoints/gpt.pt \
@@ -176,7 +188,7 @@ python generate.py \
   --text "this product is absolutely amazing"
 ```
 
-出力例：
+出力例（説明用の例示。実測ではありません）：
 
 ```
 Input: this product is absolutely amazing
@@ -224,7 +236,7 @@ python generate.py \
   --text "the neural network was trained on a large dataset of text and achieved state of the art performance on several natural language processing benchmarks"
 ```
 
-出力例：
+出力例（説明用の例示。実測ではありません）：
 
 ```
 Input: the neural network was trained on a large dataset...
@@ -238,12 +250,16 @@ Summary: neural network achieves top performance on benchmarks
 
 ### モデルサイズの選択
 
-| 設定 | d_model | num_heads | num_layers | 総パラメータ数（目安） | 用途 |
-|------|---------|-----------|------------|----------------------|------|
-| 極小 | 64  | 2 | 1 | ~100K | 動作確認・高速デバッグ |
-| 小   | 128 | 4 | 2 | ~1M   | サンプルデータでの実験 |
-| 中   | 256 | 8 | 4 | ~8M   | 実用的な小規模データ |
-| 大   | 512 | 8 | 6 | ~65M  | 中規模データ（GPU 推奨） |
+| 設定 | d_model | num_heads | num_layers | GPT | BERT | Seq2Seq | 用途（目安・未検証） |
+|------|---------|-----------|------------|-----|------|---------|------|
+| 極小 | 64  | 2 | 1 | 57K   | 62K   | 139K  | 動作確認・高速デバッグ |
+| 小   | 128 | 4 | 2 | 412K  | 428K  | 970K  | サンプルデータでの実験 |
+| 中   | 256 | 8 | 4 | 3.2M  | 3.3M  | 7.5M  | 実用的な小規模データ |
+| 大   | 512 | 8 | 6 | 19.0M | 19.2M | 44.3M | 中規模データ（GPU 推奨） |
+
+GPT / BERT / Seq2Seq の列は総パラメータ数で、語彙 115（付属の生成データ）・`d_ff = d_model × 4` のモデルを作って数えた値です。
+語彙が 1 語増えるごとに、GPT と BERT は `d_model` 個、Seq2Seq は `d_model × 3 + 1` 個増えます
+（例: 「大」の Seq2Seq は、語彙 10,000 で 59.5M）。
 
 **制約:** `d_model % num_heads == 0` であること（Multi-Head Attention の実装上の制約）
 
@@ -256,6 +272,8 @@ Summary: neural network achieves top performance on benchmarks
 ```
 
 ### 学習率の選択
+
+以下の学習率・バッチサイズ・エポック数は一般的な目安で、このリポジトリでは検証していません。
 
 - AdamW の典型的な学習率: `1e-4` 〜 `1e-3`
 - モデルが大きいほど小さな学習率が安定しやすい
@@ -275,10 +293,10 @@ Summary: neural network achieves top performance on benchmarks
 
 ### エポック数の目安
 
-- Loss が下がらなくなったら **過学習の可能性**
-- Loss が下がり続けるなら **エポック数を増やすと改善の余地あり**
-- サンプルデータ（〜20 件）: 20〜50 エポックで十分
-- 大規模データ（〜10 万件）: 3〜10 エポックで収束
+- `Loss` は下がるのに `Val Loss` が上がり始めたら **過学習**（そこで止める）
+- `Val Loss` も下がり続けるなら **エポック数を増やすと改善の余地あり**
+- サンプルデータ（〜20 件）: 20〜50 エポック（動作確認用。目安・未検証）
+- 大規模データ（〜10 万件）: 3〜10 エポック（目安・未検証）
 
 ---
 
@@ -363,6 +381,10 @@ python -c "import torch; print(torch.cuda.memory_summary())"
 python generate.py --task generation --checkpoint checkpoints/gpt.pt --text "..."
 # ↑ --task sentiment と間違えないように
 ```
+
+**「古い形式のチェックポイントです」と出る場合:**
+以前の `train.py` は語彙を pickle で保存していました。pickle は読み込むだけで任意のコードを実行できるため、
+今の `generate.py` は読み込みません（変換もしません）。今の `train.py` で学習し直してください。
 
 ### `AssertionError: d_model (128) は num_heads (6) で割り切れる必要があります`
 

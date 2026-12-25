@@ -15,11 +15,12 @@ import torch
 from torch import Tensor
 
 
-def rope_angles(seq_len: int, dim: int, base: float = 10000.0) -> tuple[Tensor, Tensor]:
+def rope_angles(seq_len: int, dim: int, base: float = 10000.0,
+                device: torch.device | str | None = None) -> tuple[Tensor, Tensor]:
     """位置 0..seq_len-1 ごと、ペアごとの cos / sin を返す。形は (seq_len, dim/2)。"""
     assert dim % 2 == 0, "dim は偶数にしてください"
-    theta = base ** (-torch.arange(0, dim, 2, dtype=torch.float32) / dim)   # (dim/2,)
-    pos = torch.arange(seq_len, dtype=torch.float32)                         # (seq_len,)
+    theta = base ** (-torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)   # (dim/2,)
+    pos = torch.arange(seq_len, dtype=torch.float32, device=device)          # (seq_len,)
     angles = torch.outer(pos, theta)                                         # (seq_len, dim/2)
     return angles.cos(), angles.sin()
 
@@ -27,7 +28,8 @@ def rope_angles(seq_len: int, dim: int, base: float = 10000.0) -> tuple[Tensor, 
 def apply_rope(x: Tensor, positions: Tensor | None = None, base: float = 10000.0) -> Tensor:
     """x: (..., seq_len, dim) に RoPE を適用する。positions を渡すと、その位置番号で回す。"""
     seq_len, dim = x.shape[-2], x.shape[-1]
-    cos, sin = rope_angles(int(positions.max()) + 1 if positions is not None else seq_len, dim, base)
+    cos, sin = rope_angles(int(positions.max()) + 1 if positions is not None else seq_len, dim, base,
+                           device=x.device)   # x と同じデバイスで作る(GPU の x でも動くように)
     if positions is not None:
         cos, sin = cos[positions], sin[positions]
     x1, x2 = x[..., 0::2], x[..., 1::2]

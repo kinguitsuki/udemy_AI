@@ -140,7 +140,14 @@ class Seq2SeqSummarizer(nn.Module):
 
         Returns:
             (batch, generated_len) の生成済みトークン ID テンソル（BOS を含む）
+            先に EOS を出した行の続きは PAD で埋まる。
+
+        Raises:
+            ValueError: src に、有効なトークンが 1 つも無い（空、または全部 PAD の）行があるとき
         """
+        if not (src != self.pad_idx).any(dim=1).all():
+            raise ValueError("要約する入力が空です(有効なトークンが 1 つも無い行があります)")
+
         self.eval()   # Dropout を無効化
         device     = src.device
         batch_size = src.size(0)
@@ -162,7 +169,7 @@ class Seq2SeqSummarizer(nn.Module):
             tgt_len = generated.size(1)
 
             # 現在の生成済み系列長に合わせた因果マスクを生成
-            # （推論時はパディングマスク不要: 生成済みトークンはすべて有効）
+            # （推論時はパディングマスク不要: PAD が入るのは終了済みの行だけで、その行の出力は使わない）
             tgt_mask = Transformer.make_causal_mask(tgt_len, device)
 
             # Decoder を実行: (batch, tgt_len, d_model)
@@ -173,6 +180,10 @@ class Seq2SeqSummarizer(nn.Module):
             # logits[:, -1, :] = 最後の位置だけ使う（次に来るトークンの予測）
             # argmax で最も確率の高いトークン ID を選択（Greedy Decoding）
             next_token = logits[:, -1, :].argmax(dim=-1, keepdim=True)  # (batch, 1)
+
+            # すでに終わったサンプルは、続きを PAD で埋める
+            # （しないと、他の行を待つ間に EOS の後ろへ余計なトークンが足される）
+            next_token = next_token.masked_fill(finished.unsqueeze(-1), self.pad_idx)
 
             # EOS を生成したサンプルに finished フラグを立てる
             # squeeze(-1) で (batch, 1) → (batch,) にしてから比較

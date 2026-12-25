@@ -1,6 +1,6 @@
 # Transformer ベース NLP 実装
 
-> English summary: [README.en.md](README.en.md)
+🌐 [English](README.en.md) | **日本語**
 
 PyTorch を使って Transformer アーキテクチャをゼロから実装した NLP 学習プロジェクトです。  
 GPT・BERT・Seq2Seq という NLP の主要 3 系統を 1 つのリポジトリで学べます。
@@ -64,10 +64,10 @@ Transformer 本体に加えて、論文 3 本を小さく実装し、論文が�
 
 ```bash
 pip install -r requirements.txt pytest matplotlib
-pytest        # 10 件(Transformer の基本性質 5 件、論文実装 5 件)
+pytest        # 76 件(数十秒)
 ```
 
-確認の範囲: 乱数の初期値でも成り立つ性質(形、因果性、丸暗記できること、論文の性質)です。
+確認の範囲: 乱数の初期値でも成り立つ性質(形、因果性、マスク、丸暗記できること、論文の性質)と、生成の停止・文脈長、データの前処理、チェックポイントの読み書き、`train.py` とデモが最後まで動くことです。
 **実データでの精度は未評価**です。付属の学習データは十数文の例で、`train.py` の結果は「動作確認用」です(3 エポックでは損失は 4.7 付近で、ほとんど下がりません)。
 
 ## プロジェクト構成
@@ -135,6 +135,8 @@ udemy_AI/
 | `--num_layers` | Transformer 層数 | 2 | 1〜6 |
 | `--epochs` | 学習エポック数 | 10 | 10〜50 |
 | `--lr` | 学習率 | 1e-4 | 1e-5〜1e-3 |
+| `--seed` | 乱数シード（同じ条件なら同じ損失になる） | 42 | — |
+| `--val_ratio` | 検証用に取り分ける割合（0 で検証なし） | 0.2 | — |
 
 ## ドキュメント
 

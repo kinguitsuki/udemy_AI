@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from papers.lora import LoRALinear
 from papers.rmsnorm import RMSNorm
-from papers.rope import apply_rope
+from papers.rope import apply_rope, rope_angles
 
 
 def test_rope_dot_product_depends_only_on_relative_position():
@@ -58,3 +58,50 @@ def test_lora_merge_gives_same_output():
     before = lora(x)
     lora.merge()
     assert torch.allclose(lora(x), before, atol=1e-5)
+
+
+def test_rope_angles_match_formula():
+    """θ_i = base^(-2i/d)。dim=4, base=10000 なら θ = [1, 0.01]。"""
+    cos, sin = rope_angles(3, 4)
+    expected = torch.tensor([[0.0, 0.0], [1.0, 0.01], [2.0, 0.02]])    # 位置 × θ
+    assert torch.allclose(cos, expected.cos(), atol=1e-6)
+    assert torch.allclose(sin, expected.sin(), atol=1e-6)
+    y = apply_rope(torch.tensor([[1.0, 0.0, 1.0, 0.0]]), positions=torch.tensor([1]))
+    assert torch.allclose(y, torch.stack([cos[1], sin[1]], dim=-1).view(1, 4), atol=1e-6)   # (1,0) → (cos, sin)
+
+
+def test_rope_runs_on_the_device_of_x():
+    """cos/sin を x と同じデバイスで作る。GPU が無くても確かめられるように meta デバイスを使う。"""
+    assert apply_rope(torch.empty(2, 6, 16, device="meta")).device.type == "meta"
+
+
+def test_lora_output_uses_alpha_over_r():
+    torch.manual_seed(0)
+    lora = LoRALinear(torch.nn.Linear(16, 8), r=2, alpha=6)            # alpha/r = 3
+    torch.nn.init.normal_(lora.B)
+    x = torch.randn(3, 16)
+    assert torch.allclose(lora(x), lora.base(x) + 3.0 * (x @ lora.A.T @ lora.B.T), atol=1e-5)
+
+
+def test_lora_can_start_learning():
+    """A まで 0 だと、A も B も勾配が 0 になり、永久に学習が始まらない。"""
+    torch.manual_seed(0)
+    lora = LoRALinear(torch.nn.Linear(16, 8), r=2, alpha=4)
+    lora(torch.randn(3, 16)).pow(2).sum().backward()
+    assert lora.A.abs().sum() > 0
+    assert lora.B.grad.abs().sum() > 0
+
+
+def test_lora_merged_state_survives_save_and_load():
+    """merge 後に保存 → 再読込しても、更新量を二重に足さない。"""
+    torch.manual_seed(0)
+    lora = LoRALinear(torch.nn.Linear(16, 8), r=2, alpha=4)
+    torch.nn.init.normal_(lora.B)
+    x = torch.randn(3, 16)
+    before = lora(x)
+    lora.merge()
+    restored = LoRALinear(torch.nn.Linear(16, 8), r=2, alpha=4)
+    restored.load_state_dict(lora.state_dict())
+    assert torch.allclose(restored(x), before, atol=1e-5)
+    restored.merge()                                                   # もう一度呼んでも足されない
+    assert torch.allclose(restored(x), before, atol=1e-5)

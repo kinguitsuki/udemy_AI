@@ -1,3 +1,5 @@
+🌐 [English](en/architecture.md) | **日本語**
+
 # Transformer NLP 実装 アーキテクチャ解説
 
 ## 1. プロジェクト概要
@@ -116,6 +118,7 @@ d_k 次元のベクトルの内積は、次元数が増えると値の分散が�
 
 ```
 mask == 0 の位置 → scores を -inf に → softmax 後に確率 ≈ 0 になる
+見てよい位置が 1 つも無い行 → 重みをすべて 0 にする（softmax の NaN を広げない）
 ```
 
 マスクには 2 種類ある:
@@ -259,7 +262,8 @@ V ← Encoder の memory（「原文のトークンの実際の内容」）
 特徴:
   - Pre-norm（GPT-2 スタイル）で深いモデルでも安定
   - Weight Tying: embedding と output_head の重みを共有
-  - 生成時: top-k + Nucleus Sampling でランダム性を制御
+  - 生成時: top-k + Nucleus Sampling でランダム性を制御（temperature=0 なら argmax）
+  - 生成時: EOS で停止。max_len を超えたら、直近の max_len トークンだけを入力にする
 ```
 
 ### BERTClassifier の特徴（`models/bert.py`）
@@ -289,7 +293,7 @@ V ← Encoder の memory（「原文のトークンの実際の内容」）
   t=0: decode([BOS], memory) → s1
   t=1: decode([BOS, s1], memory) → s2
   ...
-  EOS が出るまで繰り返す
+  EOS が出るまで繰り返す（先に終わった行の続きは PAD で埋める）
 ```
 
 ---
@@ -325,9 +329,12 @@ self.output_head.weight = self.token_embedding.weight
 x = self.embedding(src) * math.sqrt(d_model)
 ```
 
-**理由:** Positional Encoding の値は [-1, 1] の範囲だが、  
-Embedding の重みは通常 N(0, 1/√d_model) 程度になる。  
-√d_model でスケールすることで両者の振幅を揃え、位置情報が埋め込みに適切に加算される。
+**理由:** 原論文（Section 3.4）に合わせている（論文は理由を書いていない）。  
+Positional Encoding（RMS は 1/√2 ≈ 0.71）と大きさが揃うかは、Embedding の初期値で変わる。d_model=128 なら:
+
+- BERTClassifier: `nn.Embedding` の既定 N(0, 1) のまま → 掛けた後の標準偏差は約 11.3 で、PE よりずっと大きい
+- Seq2SeqSummarizer: Xavier 一様分布で上書き → 語彙 128 なら約 1.0 で、PE に近い
+- GPT: N(0, 0.02²) で上書き → 約 0.23 で、PE より小さい
 
 ### 因果マスク（Causal Mask）の生成
 
@@ -389,13 +396,15 @@ scheduler.step()
 ```python
 checkpoint = {
     'model_state': model.state_dict(),   # パラメータ名 → テンソルの辞書
-    'tokenizer':   pickle.dumps(tokenizer),  # 語彙情報を保持したトークナイザ
+    'tokenizer':   tokenizer.to_dict(),  # 語彙の辞書（文字列と整数だけ）
     'args':        vars(args),           # 学習時のハイパーパラメータ
 }
 ```
 
 **推論時の復元手順:**
-1. `torch.load()` でチェックポイントを読み込む
+1. `torch.load(weights_only=True)` でチェックポイントを読み込む（任意のコードを実行しない）
 2. `saved_args` から学習時と同じアーキテクチャのモデルを構築
 3. `model.load_state_dict(model_state)` で重みを復元
 4. `model.eval()` で推論モードに切り替え
+
+語彙を pickle で保存していた旧形式のファイルは、安全に読めないためエラーにする（学習し直しが必要）。

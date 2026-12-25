@@ -87,10 +87,10 @@ class PositionalEncoding(nn.Module):
         入力埋め込みに位置符号化を加算する。
 
         【スケールについて】
-        埋め込みは train.py や各モデルで √d_model 倍されているため、
-        PE のスケール（[-1, 1] の範囲）と合わせるために
-        Embedding でもスケーリングが必要になる。
-        → Encoder/Decoder の forward で `embedding(x) * sqrt(d_model)` として対処。
+        PE の値は [-1, 1]（RMS は 1/√2 ≈ 0.71）で、ここでは大きさを調整しない。
+        埋め込み側は、Encoder/Decoder/GPT の forward で √d_model 倍してから渡される。
+        その結果が PE と同じくらいの大きさになるかは、Embedding の初期化による
+        （encoder.py のコメントを参照）。
 
         Args:
             x: (batch, seq_len, d_model) の埋め込みテンソル

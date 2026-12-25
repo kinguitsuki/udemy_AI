@@ -81,6 +81,12 @@ class ScaledDotProductAttention(nn.Module):
         # ステップ3: softmax で確率分布に変換（各行の合計が 1 になる）
         # dim=-1 は「最後の軸（seq_k 方向）に沿って正規化」することを意味する
         attn_weights = F.softmax(scores, dim=-1)
+        if mask is not None:
+            # 【見てよい位置が 1 つも無い行の扱い】
+            # 行の全部が -inf だと softmax が 0/0 = NaN になり、放っておくと全パラメータへ広がる。
+            # マスクした位置の重みを 0 と明示し、その行は「何も見ない」（合計も 0）にする。
+            # ほかの行では、マスクした位置はもともと 0 なので、値は変わらない。
+            attn_weights = attn_weights.masked_fill(mask == 0, 0.0)
 
         # ステップ4: Dropout（訓練時のみ有効。eval モードでは何もしない）
         # Attention の重みにランダムにゼロを入れることで過学習を防ぐ

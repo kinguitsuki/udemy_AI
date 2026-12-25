@@ -1,3 +1,5 @@
+🌐 [English](en/ml_fundamentals.md) | **日本語**
+
 # 機械学習・LLM 基礎大全
 
 > 対象読者: 機械学習・深層学習の経験がほぼゼロの初心者  
@@ -446,8 +448,14 @@ out = embedding(token_ids)
 ```
 
 **スケーリング（√d_model 倍）の理由**:  
-埋め込みベクトルは初期化時に標準正規分布(分散1)でサンプリングされる。  
-Positional Encoding の値スケールと合わせるため √128 ≈ 11.3 倍する。
+原論文（Section 3.4）に合わせて √128 ≈ 11.3 倍する（論文は理由を書いていない）。  
+Positional Encoding（RMS は 1/√2 ≈ 0.71）と大きさが揃うかは、埋め込みの初期値で変わる（d_model=128, 語彙 128 での実測）:
+
+| 初期化 | 使っているモデル | 掛ける前の標準偏差 | 掛けた後 |
+|---|---|---|---|
+| `nn.Embedding` の既定 N(0, 1) | BERTClassifier | 1.00 | 11.4（PE よりずっと大きい） |
+| Xavier 一様分布 | Seq2SeqSummarizer | 0.088 | 1.00（PE に近い） |
+| N(0, 0.02²) | GPT | 0.020 | 0.23（PE より小さい） |
 
 ---
 
@@ -546,7 +554,8 @@ Step 1: スコア計算
   出力: scores(B, L, L)  ← 各トークンペアの注目度スコア
 
 Step 2: マスク適用（必要な場合）
-  scores[mask] = -1e9   ← exp(-∞) = 0 → 注目しないトークンを無効化
+  scores[mask == 0] = -∞   ← exp(-∞) = 0 → 注目しないトークンを無効化
+  （mask は True / 1 = 見てよい、False / 0 = 見ない）
 
 Step 3: 注意重みの正規化
   weights = softmax(scores, dim=-1)
@@ -576,9 +585,9 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
     scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_k)
     # 出力: (B, num_heads, L, L)
 
-    # Step2: マスク
+    # Step2: マスク（True = 見てよい、False = 見ない）
     if mask is not None:
-        scores = scores.masked_fill(mask, float('-inf'))
+        scores = scores.masked_fill(mask == 0, float('-inf'))
 
     # Step3: 確率化
     weights = F.softmax(scores, dim=-1)  # (B, num_heads, L, L)
@@ -604,14 +613,14 @@ Q @ K^T = [[1*1+0*0, 1*0+0*1, 1*1+0*1],   [[1, 0, 1],
        [0.00, 0.71, 0.71],
        [0.71, 0.71, 1.41]]
 
-softmax(行ごと) = [[0.42, 0.16, 0.42],
-                  [0.16, 0.42, 0.42],
-                  [0.21, 0.21, 0.58]]
+softmax(行ごと) = [[0.40, 0.20, 0.40],
+                  [0.20, 0.40, 0.40],
+                  [0.25, 0.25, 0.50]]
 
 出力 = weights @ V
-行0: 0.42×[10,0] + 0.16×[0,10] + 0.42×[5,5] = [6.3, 3.7]
-行1: 0.16×[10,0] + 0.42×[0,10] + 0.42×[5,5] = [3.7, 6.3]
-行2: 0.21×[10,0] + 0.21×[0,10] + 0.58×[5,5] = [5.0, 5.0]
+行0: 0.40×[10,0] + 0.20×[0,10] + 0.40×[5,5] = [6.0, 4.0]
+行1: 0.20×[10,0] + 0.40×[0,10] + 0.40×[5,5] = [4.0, 6.0]
+行2: 0.25×[10,0] + 0.25×[0,10] + 0.50×[5,5] = [5.0, 5.0]
 ```
 
 ---
@@ -778,7 +787,9 @@ Pre-norm の利点: 学習初期から安定。深いモデル（12層以上）�
 
 ## 3-7. マスク（Mask）の種類
 
-Transformer には 2 種類のマスクがある。
+Transformer には 2 種類のマスクがある。  
+向きは、このリポジトリのコード（`transformer/transformer.py`）と同じく **True = 見てよい、False = 見ない** で統一する。
+（PyTorch の `nn.MultiheadAttention` は逆で、True = 見ない。ほかのコードを読むときは注意）
 
 ### パディングマスク（Padding Mask）
 
@@ -789,16 +800,16 @@ Transformer には 2 種類のマスクがある。
 文1: "I love dogs" → [1, 2, 3]
 文2: "Hi"          → [4, 0, 0]  ← PAD(0) で埋めた
 
-Padding Mask（True=マスクする）:
-  文1: [False, False, False]
-  文2: [False, True,  True]   ← PAD位置にマスク
+Padding Mask（True=見てよい）:
+  文1: [True, True,  True]
+  文2: [True, False, False]   ← PAD位置は見ない
 ```
 
 ```python
 def make_pad_mask(seq, pad_idx=0):
     # seq: (B, L)
     # 出力: (B, 1, 1, L)  ← ブロードキャスト用に次元を追加
-    return (seq == pad_idx).unsqueeze(1).unsqueeze(2)
+    return (seq != pad_idx).unsqueeze(1).unsqueeze(2)
 ```
 
 ### 因果マスク（Causal Mask / Look-Ahead Mask）
@@ -810,20 +821,17 @@ GPT やデコーダで使用。未来のトークンを参照できないよう�
 位置1は位置0,1を参照できる
 位置2は位置0,1,2を参照できる（位置3以降はマスク）
 
-マスク行列（True=マスクする, seq_len=4）:
-     [False, True,  True,  True ]   ← 位置0: 自分だけ見える
-     [False, False, True,  True ]   ← 位置1: 0,1が見える
-     [False, False, False, True ]   ← 位置2: 0,1,2が見える
-     [False, False, False, False]   ← 位置3: 全部見える
+マスク行列（True=見てよい, seq_len=4）= 下三角が True:
+     [True,  False, False, False]   ← 位置0: 自分だけ見える
+     [True,  True,  False, False]   ← 位置1: 0,1が見える
+     [True,  True,  True,  False]   ← 位置2: 0,1,2が見える
+     [True,  True,  True,  True ]   ← 位置3: 全部見える
 ```
 
 ```python
 def make_causal_mask(seq_len, device):
-    # 下三角行列を作る
-    mask = torch.triu(
-        torch.ones(seq_len, seq_len, dtype=torch.bool, device=device),
-        diagonal=1
-    )
+    # 下三角（対角線を含む）が True の行列を作る
+    mask = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool, device=device))
     # 出力: (1, 1, seq_len, seq_len)  ← ブロードキャスト用
     return mask.unsqueeze(0).unsqueeze(0)
 ```
@@ -1000,15 +1008,16 @@ class BERTClassifier(nn.Module):
         # src: (B, L)  ← [CLS] + トークン列
 
         # パディングマスクの構築
-        src_key_padding_mask = None
+        src_mask = None
         if attention_mask is not None:
             # attention_mask=1: 注意する, 0: 無視する
-            src_key_padding_mask = (attention_mask == 0).unsqueeze(1).unsqueeze(2)
+            # この向き（1 = 見てよい）のまま、形だけ (B, 1, 1, L) にする
+            src_mask = attention_mask.unsqueeze(1).unsqueeze(2)
 
         # エンコーダで文脈化
         x = self.embedding(src) * math.sqrt(self.d_model)  # (B, L, D)
         x = self.pos_encoding(x)                            # (B, L, D)
-        x = self.encoder(x, mask=src_key_padding_mask)      # (B, L, D)
+        x = self.encoder(x, mask=src_mask)                  # (B, L, D)
 
         # [CLS] トークン（位置0）を抽出
         cls_output = x[:, 0, :]   # (B, D)
@@ -1254,11 +1263,9 @@ with torch.no_grad():  # 勾配計算を無効化（メモリ節約・高速化�
 ### 保存
 
 ```python
-import pickle
-
 checkpoint = {
     'model_state': model.state_dict(),   # 全パラメータの値
-    'tokenizer': tokenizer,              # 語彙（pickle でシリアライズ）
+    'tokenizer': tokenizer.to_dict(),    # 語彙（文字列と整数だけの辞書）
     'args': vars(args),                  # ハイパーパラメータ
 }
 torch.save(checkpoint, 'checkpoints/gpt.pt')
@@ -1267,18 +1274,19 @@ torch.save(checkpoint, 'checkpoints/gpt.pt')
 ### 読み込み
 
 ```python
-checkpoint = torch.load('checkpoints/gpt.pt', map_location='cpu')
+checkpoint = torch.load('checkpoints/gpt.pt', map_location='cpu', weights_only=True)
 # map_location='cpu': GPU で保存したモデルを CPU で読み込む場合に必要
+# weights_only=True: テンソルと基本型だけを読む。pickle は読み込むだけで任意のコードを
+#                    実行できるので、語彙も pickle ではなく辞書で保存している
 
 # モデルを同じ設定で再構築
 args = checkpoint['args']
-model = GPT(vocab_size=args['vocab_size'], d_model=args['d_model'], ...)
+tokenizer = SimpleTokenizer.from_dict(checkpoint['tokenizer'])
+model = GPT(vocab_size=tokenizer.vocab_size, d_model=args['d_model'], ...)
 
 # パラメータを復元
 model.load_state_dict(checkpoint['model_state'])
 # strict=True（デフォルト）: 保存時と同じ構造でないとエラー
-
-tokenizer = checkpoint['tokenizer']
 ```
 
 ---

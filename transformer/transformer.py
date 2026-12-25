@@ -27,9 +27,11 @@ class Transformer(nn.Module):
     """
     標準的なエンコーダ-デコーダ Transformer。
 
-    【パラメータサイズの目安（d_model=512, num_heads=8, num_layers=6）】
-    原論文の "Base" モデルに相当し、約 65M パラメータ。
-    本プロジェクトのデフォルト（d_model=128, num_layers=2）では約 1M パラメータ程度。
+    【パラメータ数（数えた値）】
+    d_model=512, num_heads=8, num_layers=6 は原論文の "Base" モデルに相当する。
+    論文は約 65M（語彙約 37,000。埋め込み 2 つと出力層で重みを共有）。
+    この実装は共有しないので、同じ語彙だと約 101M になる。
+    d_model=128, num_heads=4, num_layers=2, d_ff=512 で語彙 115 なら約 0.97M。
     """
 
     def __init__(self, src_vocab_size: int, tgt_vocab_size: int, d_model: int = 512, num_heads: int = 8,
@@ -70,12 +72,13 @@ class Transformer(nn.Module):
         Xavier 初期化はフォワードパスとバックプロパゲーションの両方で
         分散を揃えることで、深いネットワークの学習を安定させる。
 
-        【バイアスと埋め込みは対象外の理由】
-        - バイアス (1D テンソル): 0 初期化がデフォルトで問題なし
-        - 埋め込み (lookup table): 各モデルの _init_weights で個別に設定
+        【対象になるもの・ならないもの】
+        - 対象  : 2D の重み。線形層のほか、埋め込み (vocab_size × d_model) も 2D なので含まれる
+                  （nn.Embedding の既定 N(0, 1) を上書きする）
+        - 対象外: 1D のパラメータ（線形層のバイアス、LayerNorm の γ・β）。PyTorch の既定のまま
         """
         for p in self.parameters():
-            if p.dim() > 1:   # 2D 以上 = 重み行列のみを対象（バイアスは 1D なので除外）
+            if p.dim() > 1:   # 2D 以上 = 重み行列と埋め込みが対象（バイアスは 1D なので除外）
                 nn.init.xavier_uniform_(p)
 
     def encode(self, src: Tensor, src_mask: Tensor = None) -> Tensor:

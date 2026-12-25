@@ -4,11 +4,11 @@ train.py — Transformer ベースの NLP モデルを学習するスクリプ�
 【全体フロー】
 1. コマンドライン引数を解析（タスク・ハイパーパラメータ）
 2. サンプルデータを取得
-3. トークナイザを構築し、Dataset を作成
+3. トークナイザを構築し、Dataset を作成（学習用と検証用に分ける）
 4. DataLoader でバッチ処理の設定
 5. モデルを構築してデバイスに移動
 6. AdamW + CosineAnnealingLR でオプティマイザ・スケジューラ設定
-7. 学習ループ（エポック × バッチ）
+7. 学習ループ（エポック × バッチ。エポックごとに検証損失も出す）
 8. チェックポイントを保存（モデル重み + トークナイザ + ハイパーパラメータ）
 
 対応タスク:
@@ -20,15 +20,16 @@ train.py — Transformer ベースの NLP モデルを学習するスクリプ�
     python train.py --task generation --epochs 20 --save_path checkpoints/gpt.pt
     python train.py --task sentiment  --epochs 10 --save_path checkpoints/bert.pt
     python train.py --task summarization --epochs 15 --save_path checkpoints/seq2seq.pt
+    python train.py --task generation --seed 0 --val_ratio 0.2   # 乱数シードと検証用の割合を指定
 """
 
 import argparse
 import os
-import pickle
+import random
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset, random_split
 
 from data.tokenizer import SimpleTokenizer
 from data.dataset import TextGenerationDataset, SentimentDataset, SummarizationDataset
@@ -215,6 +216,80 @@ def build_model(task: str, tokenizer: SimpleTokenizer, args: argparse.Namespace)
         )
 
 
+def set_seed(seed: int) -> None:
+    """
+    乱数シードを固定する（重みの初期値・Dropout が毎回同じになる）。
+
+    データの分割とシャッフルは、main() で専用の Generator に同じシードを渡して固定する。
+    GPU では、シードを固定しても演算の順序の違いで結果がわずかに変わることがある。
+    """
+    random.seed(seed)
+    torch.manual_seed(seed)   # CUDA のシードも同時に設定される
+
+
+def split_dataset(dataset: Dataset, val_ratio: float, seed: int) -> tuple[Dataset, Dataset | None]:
+    """
+    Dataset を学習用と検証用に分ける。
+
+    【なぜ分けるか】
+    学習に使ったデータの損失だけを見ても、丸暗記（過学習）なのか、
+    初めて見るデータにも通用するのか区別できない。検証用は学習に使わず、損失だけを測る。
+
+    【注意】語彙は分割前の全データから作っている。検証用にしか出ない単語は、
+    語彙にはあるが一度も学習されないので、その分だけ検証損失は高く出る。
+
+    Args:
+        val_ratio : 検証用にする割合（0 以上 1 未満）。0 なら分けない
+
+    Returns:
+        (学習用, 検証用) のタプル。val_ratio=0 のとき検証用は None
+
+    Raises:
+        ValueError: val_ratio が範囲外、または学習用が 1 件も残らないとき
+    """
+    if not 0.0 <= val_ratio < 1.0:
+        raise ValueError(f"val_ratio は 0 以上 1 未満にしてください: {val_ratio}")
+    if val_ratio == 0.0:
+        return dataset, None
+    n_val   = max(1, round(len(dataset) * val_ratio))   # 少なくとも 1 件は検証に回す
+    n_train = len(dataset) - n_val
+    if n_train < 1:
+        raise ValueError(f"学習用のデータが残りません(全 {len(dataset)} 件, val_ratio={val_ratio})")
+    train_set, val_set = random_split(
+        dataset, [n_train, n_val], generator=torch.Generator().manual_seed(seed)
+    )
+    return train_set, val_set
+
+
+def compute_loss(model: nn.Module, batch: list, criterion: nn.Module,
+                 device: torch.device, task: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    1 バッチの損失と、その正解ラベルを返す（学習と検証で共通）。
+
+    バッチの構造がタスクごとに異なるため、task で分岐する。
+    """
+    if task == 'generation':
+        input_ids, target_ids = [b.to(device) for b in batch]
+        logits = model(input_ids)   # (batch, seq_len, vocab_size)
+        # CrossEntropyLoss は (N, C) と (N,) の形を期待するため平坦化
+        # (batch * seq_len, vocab_size) vs (batch * seq_len,)
+        return criterion(logits.view(-1, logits.size(-1)), target_ids.view(-1)), target_ids
+
+    elif task == 'sentiment':
+        input_ids, attention_mask, labels = [b.to(device) for b in batch]
+        logits = model(input_ids, attention_mask)   # (batch, num_classes)
+        # 分類タスクは系列ではなくバッチ単位のラベルなので平坦化不要
+        return criterion(logits, labels), labels
+
+    elif task == 'summarization':
+        src, tgt_input, tgt_target = [b.to(device) for b in batch]
+        logits = model(src, tgt_input)   # (batch, tgt_len, vocab_size)
+        return criterion(logits.view(-1, logits.size(-1)), tgt_target.view(-1)), tgt_target
+
+    else:
+        raise ValueError(f"Unknown task: {task}")
+
+
 def train_epoch(model: nn.Module, dataloader: DataLoader, optimizer: torch.optim.Optimizer,
                 criterion: nn.Module, device: torch.device, task: str) -> float:
     """
@@ -248,23 +323,7 @@ def train_epoch(model: nn.Module, dataloader: DataLoader, optimizer: torch.optim
         # 勾配の初期化（PyTorch は勾配を累積するので毎バッチリセットが必要）
         optimizer.zero_grad()
 
-        if task == 'generation':
-            input_ids, target_ids = [b.to(device) for b in batch]
-            logits = model(input_ids)   # (batch, seq_len, vocab_size)
-            # CrossEntropyLoss は (N, C) と (N,) の形を期待するため平坦化
-            # (batch * seq_len, vocab_size) vs (batch * seq_len,)
-            loss = criterion(logits.view(-1, logits.size(-1)), target_ids.view(-1))
-
-        elif task == 'sentiment':
-            input_ids, attention_mask, labels = [b.to(device) for b in batch]
-            logits = model(input_ids, attention_mask)   # (batch, num_classes)
-            # 分類タスクは系列ではなくバッチ単位のラベルなので平坦化不要
-            loss = criterion(logits, labels)
-
-        elif task == 'summarization':
-            src, tgt_input, tgt_target = [b.to(device) for b in batch]
-            logits = model(src, tgt_input)   # (batch, tgt_len, vocab_size)
-            loss = criterion(logits.view(-1, logits.size(-1)), tgt_target.view(-1))
+        loss, _ = compute_loss(model, batch, criterion, device, task)
 
         # 誤差逆伝播: 計算グラフを逆向きに辿って各パラメータの勾配を計算
         loss.backward()
@@ -284,7 +343,27 @@ def train_epoch(model: nn.Module, dataloader: DataLoader, optimizer: torch.optim
     return total_loss / len(dataloader)
 
 
-def main():
+@torch.no_grad()
+def evaluate(model: nn.Module, dataloader: DataLoader, criterion: nn.Module,
+             device: torch.device, task: str) -> float:
+    """
+    検証データの平均損失を返す（パラメータは更新しない）。
+
+    criterion はバッチ内の平均を返すので、損失を数えた正解の個数で重み付けして合計する。
+    こうすると、結果がバッチの区切り方に左右されない。
+    """
+    model.eval()   # Dropout を無効化
+    ignore_index = criterion.ignore_index   # 指定しない場合も -100 が入っている
+    total_loss, total_count = 0.0, 0
+    for batch in dataloader:
+        loss, targets = compute_loss(model, batch, criterion, device, task)
+        count = int((targets != ignore_index).sum())
+        total_loss  += loss.item() * count
+        total_count += count
+    return total_loss / total_count
+
+
+def main(argv: list[str] | None = None) -> list[dict]:
     """
     コマンドライン引数を解析し、学習ループを実行してチェックポイントを保存する。
 
@@ -292,6 +371,12 @@ def main():
     - タスク固有の設定は --task で分岐
     - モデルアーキテクチャは全タスク共通（GPT/BERT/Seq2Seq で同じ引数を再利用）
     - 学習率・バッチサイズ・エポック数は基本的なハイパーパラメータとして公開
+
+    Args:
+        argv: 引数のリスト。None ならコマンドラインから読む（テストから呼ぶときに渡す）
+
+    Returns:
+        エポックごとの {'epoch', 'train_loss', 'val_loss'}。検証しない場合 val_loss は None
     """
     parser = argparse.ArgumentParser(
         description='Train Transformer-based NLP models',
@@ -307,6 +392,11 @@ def main():
     parser.add_argument('--lr',         type=float, default=1e-4,
                         help='学習率。大きすぎると Loss が NaN になることがある')
 
+    parser.add_argument('--seed',       type=int,   default=42,
+                        help='乱数シード（初期値・分割・シャッフル・Dropout を固定する）')
+    parser.add_argument('--val_ratio',  type=float, default=0.2,
+                        help='検証用に取り分ける割合（0 で検証なし。全データで学習する）')
+
     # --- モデルアーキテクチャ ---
     # 注意: d_model は num_heads で割り切れる必要がある（Multi-Head Attention の制約）
     parser.add_argument('--d_model',    type=int, default=128,
@@ -319,7 +409,8 @@ def main():
     parser.add_argument('--save_path', type=str, default='checkpoint.pt',
                         help='チェックポイントの保存先パス（ディレクトリは自動作成）')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    set_seed(args.seed)
 
     # GPU が利用可能であれば CUDA を使用する（なければ CPU にフォールバック）
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -330,12 +421,16 @@ def main():
     data = get_sample_data(args.task)
     tokenizer, dataset = build_tokenizer_and_dataset(args.task, data, args)
     print(f"Vocab size: {tokenizer.vocab_size}")
-    print(f"Dataset size: {len(dataset)}")
+    train_set, val_set = split_dataset(dataset, args.val_ratio, args.seed)
+    print(f"Dataset size: {len(dataset)} (train: {len(train_set)}, val: {len(val_set) if val_set else 0})")
 
     # DataLoader: バッチ処理・シャッフル・並列ロードを自動管理
     # shuffle=True: 毎エポックでデータの順序をランダム化して過学習を防ぐ
     # drop_last=False: 端数バッチ（batch_size に満たない最後のバッチ）も使用する
-    dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, drop_last=False)
+    # generator: シャッフルの順序もシードで固定する
+    dataloader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, drop_last=False,
+                            generator=torch.Generator().manual_seed(args.seed))
+    val_loader = DataLoader(val_set, batch_size=args.batch_size) if val_set else None
 
     # --- モデル構築 ---
     model = build_model(args.task, tokenizer, args).to(device)
@@ -372,10 +467,14 @@ def main():
         criterion = nn.CrossEntropyLoss(ignore_index=pad_idx)
 
     # --- 学習ループ ---
+    history = []
     for epoch in range(1, args.epochs + 1):
         avg_loss = train_epoch(model, dataloader, optimizer, criterion, device, args.task)
         scheduler.step()   # エポックごとに学習率を更新
-        print(f"Epoch {epoch}/{args.epochs} | Loss: {avg_loss:.4f} | LR: {scheduler.get_last_lr()[0]:.6f}")
+        val_loss = evaluate(model, val_loader, criterion, device, args.task) if val_loader else None
+        val_text = f" | Val Loss: {val_loss:.4f}" if val_loss is not None else ""
+        print(f"Epoch {epoch}/{args.epochs} | Loss: {avg_loss:.4f}{val_text} | LR: {scheduler.get_last_lr()[0]:.6f}")
+        history.append({'epoch': epoch, 'train_loss': avg_loss, 'val_loss': val_loss})
 
     # --- チェックポイント保存 ---
     # 保存先ディレクトリが存在しない場合は自動作成（exist_ok=True でエラーを無視）
@@ -386,14 +485,16 @@ def main():
     checkpoint = {
         # モデルの重み: state_dict はパラメータ名 → テンソルの辞書
         'model_state': model.state_dict(),
-        # トークナイザ: pickle でシリアライズして保存（語彙情報を推論時に復元するため）
-        'tokenizer':   pickle.dumps(tokenizer),
+        # トークナイザ: 語彙を普通の辞書で保存（推論時に復元するため）
+        # pickle にすると読み込み時に任意のコードを実行できてしまうので使わない
+        'tokenizer':   tokenizer.to_dict(),
         # 学習時のハイパーパラメータ: 推論時に同じアーキテクチャを再現するために保存
         # vars(args) で argparse.Namespace を辞書に変換
         'args':        vars(args),
     }
     torch.save(checkpoint, args.save_path)
     print(f"Checkpoint saved to: {args.save_path}")
+    return history
 
 
 if __name__ == '__main__':

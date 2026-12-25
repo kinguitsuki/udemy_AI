@@ -16,7 +16,7 @@ generate.py — 学習済み Transformer モデルを使った推論スクリプ
 【チェックポイントの構造】
 train.py が保存する checkpoint には:
   'model_state' : モデルの全パラメータ（重みのテンソル辞書）
-  'tokenizer'   : pickle シリアライズされたトークナイザ
+  'tokenizer'   : 語彙の辞書（SimpleTokenizer.to_dict() の出力）
   'args'        : 学習時のハイパーパラメータ（d_model, num_heads など）
 が含まれる。
 
@@ -59,12 +59,27 @@ def load_checkpoint(checkpoint_path: str, device: torch.device):
           model_state_dict: パラメータ名 → テンソルの辞書
           tokenizer       : SimpleTokenizer インスタンス（語彙情報を含む）
           saved_args      : 学習時のハイパーパラメータ辞書
-    """
-    checkpoint = torch.load(checkpoint_path, map_location=device)
 
-    # pickle.loads(): バイト列から Python オブジェクトを復元する
-    # トークナイザ全体（token2id, id2token, vocab_size）が復元される
-    tokenizer: SimpleTokenizer = pickle.loads(checkpoint['tokenizer'])
+    Raises:
+        ValueError: 旧形式、または重み・辞書以外を含むファイルのとき
+    """
+    # weights_only=True: テンソルと基本型（辞書・文字列・数値など）だけを読む。
+    # pickle は読み込むだけで任意のコードを実行できるので、出所の分からない .pt でも
+    # コードが動かないように、pickle.loads() は使わない。
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    except pickle.UnpicklingError as e:
+        raise ValueError(
+            f"{checkpoint_path} を安全に読み込めません(重み・辞書以外のものが含まれています)"
+        ) from e
+
+    # 旧形式は、トークナイザが pickle のバイト列。安全に読めないので、変換せずに断る
+    if not isinstance(checkpoint.get('tokenizer'), dict):
+        raise ValueError(
+            f"{checkpoint_path} は古い形式のチェックポイントです(トークナイザが pickle)。"
+            "今の train.py で学習し直してください"
+        )
+    tokenizer = SimpleTokenizer.from_dict(checkpoint['tokenizer'])
 
     # 学習時のハイパーパラメータ（d_model, num_heads, num_layers など）を復元
     # 推論時にまったく同じアーキテクチャのモデルを再構築するために必要
@@ -163,10 +178,12 @@ def run_generation(model: GPT, tokenizer: SimpleTokenizer, text: str, device: to
 
     # generate() は @torch.no_grad() デコレータ付きなので明示的な no_grad は不要
     output_ids = model.generate(input_ids, max_new_tokens=max_new_tokens,
-                                temperature=temperature, top_k=top_k, top_p=top_p)
+                                temperature=temperature, top_k=top_k, top_p=top_p,
+                                eos_idx=tokenizer.SPECIAL_TOKENS['<EOS>'],
+                                pad_idx=tokenizer.SPECIAL_TOKENS['<PAD>'])
 
     # バッチ次元を落として 1D リストに変換
-    # output_ids: (1, seq_len + max_new_tokens) → [0]: (seq_len + max_new_tokens,)
+    # output_ids: (1, seq_len + 生成数) → [0]: (seq_len + 生成数,)  ※ EOS が出れば途中で終わる
     generated = output_ids[0].tolist()
     # skip_special=True で BOS/EOS/PAD などの特殊トークンを除外してデコード
     return tokenizer.decode(generated, skip_special=True)
@@ -242,9 +259,14 @@ def run_summarization(model: Seq2SeqSummarizer, tokenizer: SimpleTokenizer, text
 
     Returns:
         生成された要約テキスト（特殊トークンを除去済み）
+
+    Raises:
+        ValueError: 入力テキストが空（空白だけ）のとき
     """
     # エンコーダへの入力: パディングのみ（BOS/CLS は不要）
     ids = tokenizer.encode(text, max_length=max_length)
+    if not ids:
+        raise ValueError("要約する入力テキストが空です")
     padded_ids, _ = tokenizer.pad(ids, max_length)   # Attention Mask は Seq2Seq では不使用
     src = torch.tensor([padded_ids], dtype=torch.long, device=device)
 
@@ -288,7 +310,7 @@ def main():
     parser.add_argument('--max_new_tokens', type=int,   default=50,
                         help='[generation] 生成する最大トークン数')
     parser.add_argument('--temperature',    type=float, default=1.0,
-                        help='[generation] サンプリング温度（低い→確実、高い→多様）')
+                        help='[generation] サンプリング温度（低い→確実、高い→多様、0→argmax）')
     parser.add_argument('--top_k',          type=int,   default=50,
                         help='[generation] Top-k サンプリング: 確率上位 k 件から選択')
     parser.add_argument('--top_p',          type=float, default=0.9,

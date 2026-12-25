@@ -187,9 +187,11 @@ class SummarizationDataset(Dataset):
         self.tgt_max_length = tgt_max_length
         self.samples        = []
 
-        for src_text, tgt_text in zip(src_texts, tgt_texts):
+        for i, (src_text, tgt_text) in enumerate(zip(src_texts, tgt_texts)):
             # ソース: 特殊トークンなし（エンコーダは素のテキストを処理するだけ）
             src_ids = tokenizer.encode(src_text, max_length=src_max_length)
+            if not src_ids:
+                raise ValueError(f"原文が空です(サンプル {i}): {src_text!r}")
 
             # ターゲット: BOS と EOS を両端に付加
             # tgt_max_length+1 で取得して分割後に tgt_max_length になるようにする
