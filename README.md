@@ -37,6 +37,37 @@ python generate.py --task summarization --checkpoint checkpoints/seq2seq.pt \
     --text "the neural network was trained on a large dataset and achieved state of the art performance"
 ```
 
+## 図で見る
+
+| | |
+|---|---|
+| ![丸暗記](docs/img/loss_overfit.png) | ![因果マスク](docs/img/attention_causal.png) |
+| 小さな GPT が 1 本の系列を丸暗記する。損失は 2.95 → 0.011(当てずっぽうは ln 20 ≒ 3.0)。学習の配線が正しいことの確認 | 注意の重み。右は因果マスク付き(GPT 型)で、未来の位置(右上)には注意しない |
+| ![RoPE](docs/img/rope_relative.png) | ![LoRA](docs/img/lora_params.png) |
+| RoPE の Q·K。斜めの縞は「値が位置の差だけで決まる」ことを表す | LoRA のランクごとの学習パラメータ数。r=8 なら 12,288 個(全部学習の 589,824 個の約 2.1%) |
+
+`python scripts/make_figures.py` で再生成できます(CPU で数十秒)。
+
+## 論文実装(`papers/`)
+
+Transformer 本体に加えて、論文 3 本を小さく実装し、論文が主張する性質をテストで確かめています。詳細と対応表は [docs/papers.md](docs/papers.md)。
+
+| 実装 | 論文 | 確かめた性質 |
+|---|---|---|
+| `papers/rope.py` | RoFormer(RoPE) | 内積が相対位置だけで決まる |
+| `papers/rmsnorm.py` | RMSNorm | 出力の RMS が 1 |
+| `papers/lora.py` | LoRA | 学習前は元と同じ出力。学習するのは少数のパラメータだけ |
+
+## テスト
+
+```bash
+pip install -r requirements.txt pytest matplotlib
+pytest        # 10 件(Transformer の基本性質 5 件、論文実装 5 件)
+```
+
+確認の範囲: 乱数の初期値でも成り立つ性質(形、因果性、丸暗記できること、論文の性質)です。
+**実データでの精度は未評価**です。付属の学習データは十数文の例で、`train.py` の結果は「動作確認用」です(3 エポックでは損失は 4.7 付近で、ほとんど下がりません)。
+
 ## プロジェクト構成
 
 ```
