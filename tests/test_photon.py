@@ -351,6 +351,7 @@ def test_mutation_wrong_kv_accounting_is_detected():
 
 
 def test_compare_script_quick_end_to_end(tmp_path):
+    pytest.importorskip("matplotlib")  # 図の生成に必要(無ければ skip)
     import scripts.photon_compare as pc
     R = pc.main(["all", "--quick", "--workdir", str(tmp_path / "w"), "--out", str(tmp_path / "o"),
                  "--threads", "2"])
