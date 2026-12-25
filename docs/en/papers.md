@@ -2,7 +2,9 @@
 
 # Papers and Their Implementations
 
-Titles, authors, and submission dates were checked on each paper's arXiv abstract page (2026-12-26).
+Titles, authors, and submission dates were checked on each paper's arXiv abstract page (2026-12-25).
+For differences from the papers (what is not done), see [section 8 of the implementation summary](implementation_summary.md#8-mapping-to-the-papers).
+
 **The implementations are small, for learning, and do not reproduce the experimental results of the papers.** What the tests check are the "properties" that each paper claims.
 
 ## Main implementations in this repository

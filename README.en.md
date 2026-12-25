@@ -19,8 +19,8 @@ You can study the three main families of NLP — GPT, BERT, and Seq2Seq — in a
 # Install dependencies
 pip install -r requirements.txt
 
-# Train text generation (about 20 epochs)
-python train.py --task generation --epochs 20 --save_path checkpoints/gpt.pt
+# Train text generation (100 epochs, memorizes the tiny training set so generation looks sensible; with 20 epochs at the default lr it only repeats "the the the")
+python train.py --task generation --epochs 100 --lr 1e-3 --val_ratio 0 --save_path checkpoints/gpt.pt
 
 # Text generation inference
 python generate.py --task generation --checkpoint checkpoints/gpt.pt --text "the quick brown fox"
@@ -50,6 +50,15 @@ python generate.py --task summarization --checkpoint checkpoints/seq2seq.pt \
 
 You can regenerate them with `python scripts/make_figures.py` (tens of seconds on CPU).
 
+### Implementation summary (with measurements)
+
+| | |
+|---|---|
+| ![Learning curves](docs/img/en/impl_learning_curves.png) | ![Hyperparameters](docs/img/en/impl_hparam_sweep.png) |
+| Learning curves from `train.py`. The training loss falls, but the validation loss barely falls or rises (overfitting, because there are only a dozen or so sentences) | Changing one hyperparameter at a time. The learning rate matters most |
+
+Input and output shapes, the parameter breakdown, attention weights, RoPE rotation, probabilities by temperature, and differences from the papers are in the **[Implementation summary](docs/en/implementation_summary.md)**.
+
 ## Paper Implementations (`papers/`)
 
 In addition to the core Transformer, three papers are implemented at small scale, and the properties each paper claims are checked by tests. For details and the mapping table, see [docs/en/papers.md](docs/en/papers.md).
@@ -64,7 +73,7 @@ In addition to the core Transformer, three papers are implemented at small scale
 
 ```bash
 pip install -r requirements.txt pytest matplotlib
-pytest        # 76 tests (tens of seconds)
+pytest        # 82 tests (tens of seconds)
 ```
 
 Scope of verification: properties that hold even with random initialization (shapes, causality, masks, the ability to memorize, the papers' properties), plus stopping and context length in generation, data preprocessing, saving and loading checkpoints, and `train.py` and the demo running to the end.
@@ -94,6 +103,7 @@ udemy_AI/
 ├── generate.py                # Inference script (argparse)
 ├── requirements.txt
 └── docs/
+    ├── implementation_summary.md # Implementation summary (measured tables and figures)
     ├── architecture.md        # Detailed architecture guide
     └── tutorial.md            # Setup, training, and inference guide
 ```
@@ -144,5 +154,6 @@ udemy_AI/
 |------------|------|------|
 | [Onboarding guide for newcomers](docs/en/onboarding.md) | **Beginners / new team members** | Analogies for the concepts, hands-on exercises, and practice problems |
 | [Machine Learning & LLM Fundamentals](docs/en/ml_fundamentals.md) | **Complete ML beginners** | All the fundamentals, from tensors to the training loop, explained with numerical examples |
+| [Implementation summary](docs/en/implementation_summary.md) | Everyone | Structure, shapes, hyperparameters, measured tables and figures, differences from the papers, limitations |
 | [Architecture guide](docs/en/architecture.md) | Intermediate and above | Formulas, details of design decisions, and diagrams |
 | [Tutorial](docs/en/tutorial.md) | Everyone | Setup, usage examples, and troubleshooting |

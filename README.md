@@ -19,8 +19,8 @@ GPT・BERT・Seq2Seq という NLP の主要 3 系統を 1 つのリポジトリ
 # 依存パッケージのインストール
 pip install -r requirements.txt
 
-# テキスト生成の学習（約 20 エポック）
-python train.py --task generation --epochs 20 --save_path checkpoints/gpt.pt
+# テキスト生成の学習（100 エポック。小さな学習データを覚えさせて、生成が自然に見えるようにする。既定の学習率で 20 エポックだと「the the the」の繰り返しになる）
+python train.py --task generation --epochs 100 --lr 1e-3 --val_ratio 0 --save_path checkpoints/gpt.pt
 
 # テキスト生成の推論
 python generate.py --task generation --checkpoint checkpoints/gpt.pt --text "the quick brown fox"
@@ -50,6 +50,15 @@ python generate.py --task summarization --checkpoint checkpoints/seq2seq.pt \
 
 `python scripts/make_figures.py` で再生成できます(CPU で数十秒)。
 
+### 実装まとめ(実測つき)
+
+| | |
+|---|---|
+| ![学習曲線](docs/img/impl_learning_curves.png) | ![ハイパーパラメータ](docs/img/impl_hparam_sweep.png) |
+| `train.py` の学習曲線。学習損失は下がるが、検証損失はほとんど下がらないか上がる(十数文しか無いための過学習) | ハイパーパラメータを 1 つずつ変えた結果。学習率が一番効く |
+
+入出力の形、パラメータ数の内訳、注意の重み、RoPE の回転、温度ごとの確率、論文との違いは **[実装まとめ](docs/implementation_summary.md)** にあります。
+
 ## 論文実装(`papers/`)
 
 Transformer 本体に加えて、論文 3 本を小さく実装し、論文が主張する性質をテストで確かめています。詳細と対応表は [docs/papers.md](docs/papers.md)。
@@ -64,7 +73,7 @@ Transformer 本体に加えて、論文 3 本を小さく実装し、論文が�
 
 ```bash
 pip install -r requirements.txt pytest matplotlib
-pytest        # 76 件(数十秒)
+pytest        # 82 件(数十秒)
 ```
 
 確認の範囲: 乱数の初期値でも成り立つ性質(形、因果性、マスク、丸暗記できること、論文の性質)と、生成の停止・文脈長、データの前処理、チェックポイントの読み書き、`train.py` とデモが最後まで動くことです。
@@ -94,6 +103,7 @@ udemy_AI/
 ├── generate.py                # 推論スクリプト（argparse 対応）
 ├── requirements.txt
 └── docs/
+    ├── implementation_summary.md # 実装まとめ（実測の表と図）
     ├── architecture.md        # アーキテクチャの詳細解説
     └── tutorial.md            # セットアップ・学習・推論ガイド
 ```
@@ -144,5 +154,6 @@ udemy_AI/
 |------------|------|------|
 | [新人向けオンボーディングガイド](docs/onboarding.md) | **初心者・新メンバー** | 概念の例え話・ハンズオン・演習問題付き |
 | [機械学習・LLM 基礎大全](docs/ml_fundamentals.md) | **ML 完全初心者** | テンソル〜学習ループまで全基礎を数値例付きで解説 |
+| [実装まとめ](docs/implementation_summary.md) | 全員 | 構成・入出力の形・ハイパーパラメータ・実測の表と図・論文との違い・制限 |
 | [アーキテクチャ解説](docs/architecture.md) | 中級者以上 | 数式・設計判断の詳細・図解 |
 | [チュートリアル](docs/tutorial.md) | 全員 | セットアップ・実行例・トラブルシューティング |
