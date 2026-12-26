@@ -10,6 +10,8 @@ ACL 2026 (Long Papers), pp.38365–38383 ([ACL Anthology](https://aclanthology.o
 > minutes on a CPU. It does **not** reproduce the paper's numbers (0.6B–1.2B parameters, the Pile, NVIDIA DGX H200).
 > What it checks is whether the **trends** the paper claims (smaller KV memory, lower quality, a quality–efficiency
 > trade-off through the chunk lengths, etc.) are visible at a small scale.
+>
+> **Follow-up**: a simplified GPU version with ~10M parameters on WikiText-103 is in [A Simplified GPU Reproduction of PHOTON](photon_gpu_reproduction.md).
 
 - Implementation: [`papers/photon.py`](../../papers/photon.py) (PHOTON, Block Transformer, vanilla Transformer)
 - Tests: [`tests/test_photon.py`](../../tests/test_photon.py)

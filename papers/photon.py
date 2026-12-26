@@ -50,6 +50,8 @@ PHOTON は文脈を「粗い層の状態」として持つ(縦方向の走査)�
      論文の付録 B.2 では、HierGen も RecGen もメタ文脈(C1·C2 トークン)の中では同じトップダウンのデコーダを動かし、
      再エンコードはメタ文脈ごとに行う、と書かれている。これを、メタ文脈の中では実トークンを層 2 のデコーダに戻さない、と解釈した。
      論文の図 1・図 2 は画像のため本文抽出で読めず、図との照合はできていない。
+     別の解釈(1 つ前の層 1 チャンクのエンコーダ側の状態 X^(1) を戻す)は ModelConfig(dec2_input="enc") で試せる
+     (学習・教師強制の評価のみ。GPU 版の比較で品質が大きく変わった。docs/photon_gpu_reproduction.md)。
   6. 層 1 のデコーダ G^(1) は、自分のチャンクの条件に X̂^(1)_h(同じ位置の層 2 デコーダ出力)を使う。
      ずらし(因果性のための「1 つ前」)は最上位層の X^(2)_{g-1}(と学習する開始潜在)で 1 回だけ入れる。
      論文の U_{g-1} という添字の、層ごとの具体的な扱いは本文から一意に読めなかったため、因果性を保つ最小の解釈を採った。
@@ -184,6 +186,11 @@ class ModelConfig:
     r: int = 2                   # 変換器が作る条件ベクトルの数 R(論文に値の記載なし。簡略化 4)
     alpha: float = 0.0           # 再構成損失の重み(論文の本実験は 0.0、付録 C.1 で 0.3 付近が下流精度最良)
     rec_stop_grad: bool = False  # True: 再構成損失の目標(エンコーダ側 X^(1))へ勾配を流さない(論文に記述なし。比較用)
+    # 層 2 のデコーダ G^(2) の自己回帰の入力(簡略化 5 の解釈を振るための切り替え。論文の図と照合できていない)
+    #   "self": 自分の出力 X̂^(1) を戻す(既定。メタ文脈の中では実トークンが層 2 のデコーダに入らない)
+    #   "enc" : 1 つ前の層 1 チャンクのエンコーダ側の状態 X^(1) を戻す(教師強制。メタ文脈の中の前のチャンクの
+    #           実トークンが、層 1 のエンコーダ経由で次のチャンクに届く)。学習・教師強制の評価だけに対応し、生成は未実装
+    dec2_input: str = "self"
 
 
 def _init_weights(module: nn.Module) -> None:
@@ -200,10 +207,17 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-def _record(timings: dict | None, t0: float, t1: float) -> None:
+def _now(x: Tensor) -> float:
+    """時刻(秒)。GPU のテンソルなら、先に CUDA の非同期実行を待つ(待たないと、カーネルの投入時刻しか測れない)。"""
+    if x.is_cuda:
+        torch.cuda.synchronize(x.device)
+    return time.perf_counter()
+
+
+def _record(timings: dict | None, t0: float, t1: float, x: Tensor | None = None) -> None:
     """prefill(プロンプトの一括処理)と、1 トークンずつの生成にかかった秒数を記録する。"""
     if timings is not None:
-        t2 = time.perf_counter()
+        t2 = _now(x) if x is not None else time.perf_counter()
         timings["prefill_s"], timings["decode_s"] = t1 - t0, t2 - t1
 
 
@@ -261,13 +275,13 @@ class VanillaLM(_LMBase):
         forced を渡すと、そのトークンを強制する(ロジットの整合テスト・尤度評価用)。
         返り値: (生成トークン (B, n_new), 各生成位置のロジット (B, n_new, V), キャッシュの統計)
         """
-        t0 = time.perf_counter()
+        t0 = _now(prompt)
         B = prompt.size(0)
         cache = self.stack.new_cache()
         x = torch.cat([self.bos.expand(B, 1, -1), self.emb(prompt)], dim=1)
         h = self.stack(x, cache, 0)[:, -1]
         pos = x.size(1)
-        t1 = time.perf_counter()
+        t1 = _now(h)
         out, logits_all = [], []
         for i in range(n_new):
             logits = self.head(h)
@@ -277,7 +291,7 @@ class VanillaLM(_LMBase):
             if i < n_new - 1:   # 最後のトークンは、次を予測しないので入力しない
                 h = self.stack(self.emb(tok).unsqueeze(1), cache, pos)[:, -1]
                 pos += 1
-        _record(timings, t0, t1)
+        _record(timings, t0, t1, prompt)
         stats = {"global_kv": cache.numel(), "local_kv_peak": 0, "global_kv_bytes": cache.nbytes()}
         return torch.stack(out, 1), torch.stack(logits_all, 1), stats
 
@@ -334,7 +348,7 @@ class BlockTransformerLM(_LMBase):
     @torch.no_grad()
     def decode(self, prompt: Tensor, n_new: int, forced: Tensor | None = None, greedy: bool = True,
                generator: torch.Generator | None = None, timings: dict | None = None) -> tuple[Tensor, Tensor, dict]:
-        t0 = time.perf_counter()
+        t0 = _now(prompt)
         B, P = prompt.shape
         C, D = self.cfg.block_len, self.cfg.d_model
         gcache = self.block_dec.new_cache()
@@ -344,7 +358,7 @@ class BlockTransformerLM(_LMBase):
             ctx = X[:, -1]
         else:
             ctx = self.start.expand(B, D)
-        t1 = time.perf_counter()
+        t1 = _now(ctx)
         t, out, logits_all, local_peak = n_full * C, [], [], 0
         while len(out) < n_new:
             lcache = self.token_dec.new_cache()
@@ -369,7 +383,7 @@ class BlockTransformerLM(_LMBase):
             if len(blk) == C:                                # ブロックを生成し終えたら再エンコードして 1 歩進める
                 emb = self.emb_blk(torch.stack(blk, 1)).reshape(B, 1, D)
                 ctx = self.block_dec(emb, gcache, gcache.length())[:, -1]
-        _record(timings, t0, t1)
+        _record(timings, t0, t1, prompt)
         stats = {"global_kv": gcache.numel(), "local_kv_peak": local_peak, "global_kv_bytes": gcache.nbytes()}
         return torch.stack(out, 1), torch.stack(logits_all, 1), stats
 
@@ -440,9 +454,16 @@ class PhotonLM(_LMBase):
             cache_stats.append(cache.numel())
         return torch.stack(outs, 1)
 
-    def _reconstruct1_train(self, ctx2: Tensor) -> Tensor:
-        """学習用(勾配を流す)。reconstruct1 と同じ計算を、キャッシュなしで C2 回の全体計算で行う。"""
+    def _reconstruct1_train(self, ctx2: Tensor, x1_prev: Tensor | None = None) -> Tensor:
+        """学習用(勾配を流す)。reconstruct1 と同じ計算を、キャッシュなしで C2 回の全体計算で行う。
+
+        x1_prev (N, C2, D) を渡すと(dec2_input="enc")、自分の出力の代わりにエンコーダ側の X^(1) を入力に使う。
+        1 回の因果マスク付きの計算で、C2 個の出力が同時に出る(位置 R-1+j の出力が X̂^(1)_j)。
+        """
         seq = self._expand(self.converter2, ctx2)
+        if x1_prev is not None:
+            full = torch.cat([seq, x1_prev[:, :-1]], dim=1)                     # (N, R + C2 - 1, D)
+            return self.decoder2(full)[:, self.cfg.r - 1:]
         outs = []
         for _ in range(self.cfg.c2):
             y = self.decoder2(seq)[:, -1]
@@ -463,7 +484,8 @@ class PhotonLM(_LMBase):
         X1 = self.encoder1(self.encode_units(idx))                                  # (B, M1, D)
         X2 = self.encoder2(self.summarize2(X1))                                     # (B, M2, D)
         ctx2 = torch.cat([self.start2.expand(B, 1, D), X2[:, :-1]], dim=1)          # チャンク g の条件 = X^(2)_{g-1}
-        Xhat1 = self._reconstruct1_train(ctx2.reshape(B * M2, D)).reshape(B, M1, D)  # (B, M1, D)
+        x1_prev = X1.reshape(B * M2, C2, D) if self.cfg.dec2_input == "enc" else None
+        Xhat1 = self._reconstruct1_train(ctx2.reshape(B * M2, D), x1_prev).reshape(B, M1, D)  # (B, M1, D)
         tok_in = self.emb_dec(idx).view(B, M1, C1, D)[:, :, :C1 - 1]
         seq = torch.cat([self._expand(self.converter1, Xhat1), tok_in], dim=2).view(B * M1, R + C1 - 1, D)
         h = self.decoder1(seq)[:, R - 1:]
@@ -492,7 +514,9 @@ class PhotonLM(_LMBase):
         """
         if mode not in ("hier", "rec"):
             raise ValueError(f"mode は 'hier' か 'rec': {mode}")
-        t0 = time.perf_counter()
+        if self.cfg.dec2_input != "self":
+            raise NotImplementedError("dec2_input='enc' は学習・教師強制の評価だけに対応しています(生成は未実装)")
+        t0 = _now(prompt)
         B, P = prompt.shape
         C1, C2, R, D = self.cfg.c1, self.cfg.c2, self.cfg.r, self.cfg.d_model
         Bm = self.meta_len
@@ -506,7 +530,7 @@ class PhotonLM(_LMBase):
             ctx2 = self.start2.expand(B, D)
         if mode == "rec":
             cache1 = None                                    # RecGen: 層 1 のエンコーダ側キャッシュを捨てる
-        t1 = time.perf_counter()
+        t1 = _now(ctx2)
         t, out, logits_all, local_sizes = n_meta * Bm, [], [], []
         while len(out) < n_new:
             Xhat1 = self.reconstruct1(ctx2, local_sizes)     # (B, C2, D): 実トークンに依らない(簡略化 5)
@@ -544,7 +568,7 @@ class PhotonLM(_LMBase):
                 ctx2 = self.encoder2(self.summarize2(src), cache2, cache2.length())[:, -1]
                 continue
             break
-        _record(timings, t0, t1)
+        _record(timings, t0, t1, prompt)
         g = cache2.numel() + (cache1.numel() if cache1 is not None else 0)
         gb = cache2.nbytes() + (cache1.nbytes() if cache1 is not None else 0)
         stats = {"global_kv": g, "local_kv_peak": max(local_sizes), "global_kv_bytes": gb,

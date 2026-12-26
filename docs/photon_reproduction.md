@@ -10,6 +10,8 @@ ACL 2026 (Long Papers), pp.38365–38383([ACL Anthology](https://aclanthology.or
 > 論文(6億〜12億パラメータ・Pile・NVIDIA DGX H200)の数値の再現ではありません。確かめたのは、
 > 論文が主張する**傾向**(KV メモリが減る・品質は下がる・チャンク長で品質と効率を交換できる など)が、
 > 小さな規模でも見えるかどうかです。
+>
+> **続き**: GPU で約 1,000 万パラメータ・WikiText-103 に広げた簡易版は [PHOTON の GPU 版・簡易再現](photon_gpu_reproduction.md) にあります。
 
 - 実装: [`papers/photon.py`](../papers/photon.py)(PHOTON・Block Transformer・通常の Transformer)
 - テスト: [`tests/test_photon.py`](../tests/test_photon.py)
