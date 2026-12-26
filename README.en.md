@@ -19,6 +19,7 @@ I then ran a **simplified** GPU version: WikiText-103 (bytes), about 10M paramet
 > - GPU version (simplified): byte-level, about 10M parameters (10.08M–10.92M), trained on 9% of WikiText-103 (about 49M bytes, less than one epoch). **One seed, so no error bars.** A laptop GPU (RTX 4060 Laptop, 8 GB)
 > - **This is not the paper's scale (0.6B–1.2B parameters, the Pile, GPUs) and does not reproduce the paper's numbers.** Only the trends were examined
 > - Some results did not match. An advantage over Block Transformer was not confirmed (PHOTON is better in memory and speed, Block in quality), and in this setting the upper-level context contributes little to the predictions
+> - Changing one place that I implemented by interpretation (the level-2 decoder input) improved quality a lot (test 3.281 → 1.872, Block 1.788; GPU version, one seed), so much of the quality deficit may come from that interpretation rather than from the paper's method.
 > - GPU speed was measured, but token-by-token generation is bound by launch overhead from Python, and re-measuring changed values by up to 3× (same ranking). The paper's quality evaluation (HellaSwag, etc.) is not verified. Some parts follow my own interpretation because I could not check them against the paper's figures
 
 ## Supported Tasks
