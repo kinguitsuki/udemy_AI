@@ -5,8 +5,10 @@
 This continues the [small-scale CPU reproduction](photon_reproduction.md) (~1.4M parameters, 115K characters of this repository's documents).
 The same implementation ([`papers/photon.py`](../../papers/photon.py)) was run on a GPU with a larger corpus, larger models and a longer context.
 
-> **This is a simplified version.** About 10M parameters, **one seed**, 3,000 steps per model (about 49M bytes, 9% of the training data).
-> GPU time: 47 minutes of training + about 12 minutes of measurement + a few minutes of probing, about 1 hour in total. With a single seed, **no error bars (seed variance) can be given**.
+> **This is a simplified version.** About 10M parameters. The experiments were done in two runs.
+> - **First run** (sections 1–3.5): 7 models × **one seed** × 3,000 steps (about 49M bytes, 9% of the training data). About 1 hour of GPU time.
+> - **Second run** ([section 3.6](#36-additional-experiment-second-run-generation-speed-and-kv-for-g2-input--x1-3-seeds--4000-steps)): the 4 main models (vanilla, Block, PHOTON default, PHOTON G(2) input = X(1)) × **3 seeds** × 4,000 steps (about 65.5M bytes, 12% of the training data), plus generation (HierGen / RecGen), speed and KV for the G(2) input = X(1) variant. About 2 h 10 min of GPU time (117 min of training + about 7 min of measurement + tests).
+>
 > This does not reproduce the paper's numbers (0.6B–1.2B parameters, the Pile, NVIDIA H200). The question was whether the mismatches found in the CPU version change when the model is ~7× larger and the corpus ~4,700× larger.
 
 - Experiment script: [`scripts/photon_gpu.py`](../../scripts/photon_gpu.py)
@@ -16,12 +18,13 @@ The same implementation ([`papers/photon.py`](../../papers/photon.py)) was run o
 
 ## 0. Summary
 
-| Question | Result (one seed) |
+| Question | Result (first run, one seed, unless noted) |
 |---|---|
-| Is PHOTON worse than Block Transformer (CPU mismatch 1)? | **Still worse, and the gap grew.** Test 3.281 bits/byte vs. 1.788 (vanilla Transformer: 1.604) |
-| Is the cause the inferred detail of the implementation (simplification 5)? | **Mostly, it seems.** Feeding the level-2 decoder "the encoder state of the previous level-1 chunk" improves it to 1.872, close to Block (1.788). Generation (RecGen) is not implemented for this variant, so its speed and memory were not measured |
+| Is PHOTON worse than Block Transformer (CPU mismatch 1)? | **Still worse, and the gap grew.** Test 3.281 bits/byte vs. 1.788 (vanilla Transformer: 1.604). In the second run (3 seeds, 4,000 steps): 3.216 ± 0.007 vs. 1.734 ± 0.011 (vanilla 1.565 ± 0.048) |
+| Is the cause the inferred detail of the implementation (simplification 5)? | **Mostly, it seems.** Feeding the level-2 decoder "the encoder state of the previous level-1 chunk" improves it to 1.872, close to Block (1.788). In the second run (3 seeds) it is 1.827 ± 0.002; the gap to Block (1.734 ± 0.011), 0.093, is larger than the seed spread (Block is still better) |
+| With that variant, do the memory/speed advantages remain while keeping the quality? (second run) | **Yes with HierGen; with RecGen the quality breaks down.** HierGen gives the same output as teacher forcing (identical NLL); its KV is 1/12.8 of vanilla and 1/1.6 of Block, and decoding is 1.5–1.7× faster than Block (B = 16 and 64, P = 8,192). RecGen cuts KV to 1/63 of vanilla, but the NLL degrades from 1.29 to 3.86 nats/byte (worse than the default variant's RecGen, 2.60) |
 | Collapse of the reconstruction loss (CPU mismatch 2) | **Happened again.** With α = 0.3, L_rec went to about 0.000006 and the encoder-side states became the same vector at every position (cosine 1.000). Swapping the global context does not change the NLL |
-| Measured KV cache = formula | **Matched at all 36 points** (GPU, bf16) |
+| Measured KV cache = formula | **Matched at all 36 points** (GPU, bf16). In the second run, matched at all 62 points (7 generation procedures in total) × 3 processes |
 | GPU decode speed | RecGen > HierGen > Block > vanilla in every measurement. However, **B = 1 is bound by kernel-launch overhead from Python**, and re-measuring the same setting changed values by up to 3×. The size of the ratios is not reliable |
 | Chunk-length sensitivity | The efficiency direction (smaller chunks → larger KV) matches the paper. Quality was best at (8,4), the opposite of the paper's Table 6 (smaller chunks are better). But (8,4) did not use the global context |
 
@@ -79,7 +82,7 @@ Because this is a simplified run, only two of the inferred details listed in the
 1. **Reconstruction-loss weight α**: 0 (default) and 0.3 (the value the paper's Appendix C.1 reports as best for downstream accuracy). The target's gradient is not stopped (to re-check, at a larger scale, the setting that collapsed in the CPU version).
 2. **Input of the level-2 decoder G^(2)** (simplification 5 of the CPU version): by default it "feeds back its own output X̂^(1)", so inside a meta-context (16 bytes) the real tokens of different level-1 chunks (4 bytes) cannot see each other.
    For comparison, a variant that feeds back "the **encoder-side state X^(1)** of the previous level-1 chunk" (`dec2_input="enc"`) was added. It stays causal (test `test_dec2_enc_is_causal_and_differs_from_self`), and the real tokens of the previous chunk in the same meta-context reach the next chunk (test `test_dec2_enc_lets_previous_chunk_in_same_meta_context_reach`).
-   **This variant supports training and teacher-forced evaluation only; generation (HierGen/RecGen) is not implemented**, so its speed and memory were not measured. Which reading is closer to the paper's implementation is unknown, because it could not be checked against the paper's Figures 1 and 2.
+   In the first run this variant supported training and teacher-forced evaluation only. **In the second run, generation (HierGen / RecGen) was implemented, and speed, KV and generation quality were measured** ([section 3.6](#36-additional-experiment-second-run-generation-speed-and-kv-for-g2-input--x1-3-seeds--4000-steps)). Which reading is closer to the paper's implementation is unknown, because it could not be checked against the paper's Figures 1 and 2.
 
 R and the shift position are **not verified**.
 
@@ -173,7 +176,7 @@ L_rec is measured on the full validation set (bf16 autocast); the rest on 1,024-
 |---|---|---|---|---|---|---|
 | (4,4) α = 0 | 1.043 | 0.297 | +0.212 | 2.314 | 2.430 | 0.778 |
 | (4,4) α = 0.3 | 0.000006 | 1.000 | ±0.000 | 2.391 | 2.391 | 1.000 |
-| (4,4) G(2) input = X(1) | 0.912 | 0.075 | +0.802 | (generation not implemented) | | |
+| (4,4) G(2) input = X(1) | 0.912 | 0.075 | +0.802 | (measured in the second run, section 3.6) | | |
 | (2,2) α = 0 | 0.993 | 0.231 | +1.636 | 2.217 | 3.530 | 0.167 |
 | (8,4) α = 0 | 0.966 | 0.994 | ±0.000 | 1.917 | 1.917 | 1.000 |
 | Reference: Block | — | — | +3.050 | — | — | — |
@@ -182,6 +185,94 @@ L_rec is measured on the full validation set (bf16 autocast); the rest on 1,024-
 - With α = 0 there is no recursive consistency (L_rec ≈ 1); RecGen's NLL is 0.12 worse than HierGen's, with 78% agreement. For (2,2) the NLL gap grows to 1.31 (the more the model relies on the global context, the more RecGen's approximation error matters).
 - Difference from the CPU version: for (4,4) α = 0, the contribution of the global context grew from +0.04 to +0.21 nats. With a larger scale and corpus, the upper level is used a little. It is still far smaller than Block's global path (+3.05).
 
+### 3.6 Additional experiment (second run): generation, speed and KV for G(2) input = X(1); 3 seeds × 4,000 steps
+
+This checks the two questions left by the first run: "when the G(2) input = X(1) variant generates, do the memory/speed advantages remain?" and "is the one-seed gap just chance?".
+The 4 main models were retrained from scratch with **3 seeds (0, 1, 2) × 4,000 steps** (16 sequences × 1,024 bytes, 65,536,000 bytes in total). Other settings are as in section 1.2 (the cosine learning-rate schedule is re-drawn for 4,000 steps). Training took 117 minutes in total.
+
+#### 3.6.1 Generation procedures for the G(2) input = X(1) variant (how faithful to the paper)
+
+| Procedure | What it does | Relation to the paper |
+|---|---|---|
+| HierGen | Re-encodes each generated level-1 chunk (4 bytes) with the level-1 encoder and feeds its X^(1) back to the level-2 decoder G^(2), one step at a time. Updates the top level once per meta-context (16 bytes) | Same frame as the paper's HierGen (Definition B.2: re-encode generated tokens bottom-up). Feeding X^(1) to G^(2) is our reading |
+| RecGen | After the prefill, **discards the level-1 encoder KV** (as in the paper's Definition B.3). Since X^(1) is not available, G^(2) gets its own output X̂^(1), and the top level is updated from a summary of X̂^(1) | Discarding the KV and updating the top level from the reconstruction follow the paper. Replacing X^(1) with X̂^(1) is our inference, assuming the paper's recursive consistency (X̂^(1) = X^(1)). **G^(2) gets a different input than in training** |
+| rec_win | Like RecGen, discards the global level-1 KV, but runs the level-1 encoder **only within the current meta-context** (at most 3 chunks) and feeds that X^(1) to G^(2) | **Not in the paper**; our addition. Bounded KV, but different from the training-time X^(1) (which sees the full context) |
+
+- The paper's Appendix B says that "HierGen and RecGen run the same top-down decoder stack and differ only in how the next top-level input is built". In this variant's HierGen the decoder depends on the encoder-side X^(1), so **it seems not to fit that statement as is**. The default reading (feeding back X̂^(1)) does fit it. Which reading is the paper's implementation remains unknown.
+- Tests (`tests/test_photon_gpu.py`): HierGen logits match teacher forcing (prompt lengths 0, 3, 4, 13, 16, 32, around level-1 chunk and meta-context boundaries, max difference ≤ 1e-5); free greedy generation re-fed through teacher forcing gives the same argmax; RecGen / rec_win hold no level-1 encoder KV and their local KV does not depend on the context length; measured KV = formula. rec_win matches HierGen only inside the first meta-context, and RecGen departs from the second level-1 chunk (both by design). On the GPU, measured KV = formula was also checked in bf16.
+
+#### 3.6.2 Quality over 3 seeds (full test set, bits / byte)
+
+![Learning curves and test loss over 3 seeds](../img/en/photon_gpu_seeds.png)
+
+| Model | Seeds | Steps | Test (mean ± std) | Range | Validation (mean ± std) | Time per run |
+|---|---|---|---|---|---|---|
+| Vanilla Transformer | 3 | 4,000 | 1.565 ± 0.048 | 1.522–1.617 | 1.550 ± 0.035 | 12.0–12.3 min |
+| Block Transformer (simplified) | 3 | 4,000 | 1.734 ± 0.011 | 1.721–1.741 | 1.707 ± 0.010 | 10.2–10.7 min |
+| PHOTON default | 3 | 4,000 | 3.216 ± 0.007 | 3.211–3.224 | 3.201 ± 0.007 | 8.1–10.6 min |
+| PHOTON G(2) input = X(1) | 3 | 4,000 | 1.827 ± 0.002 | 1.825–1.828 | 1.798 ± 0.002 | 6.4–7.5 min |
+
+- The ranking (vanilla < Block < G(2) input = X(1) < default) was the same for all 3 seeds. The gap between G(2) input = X(1) and Block (0.093) is larger than either model's seed spread (at most 0.02).
+- Only the vanilla Transformer shows a large seed spread (range 0.095).
+- **The learning curves have not flattened yet.** From step 3,600 to 4,000 the validation loss still fell by 0.013–0.022 (vanilla), 0.014–0.019 (Block), 0.010–0.017 (G(2) input = X(1)) and 0.003–0.005 (default) (range over 3 seeds). Training was stopped at 4,000 steps because of the GPU-time limit.
+- All models improved over the first run (3,000 steps, seed 0), e.g. vanilla 1.604 → 1.522 and G(2) input = X(1) 1.872 → 1.825 (both seed 0).
+
+#### 3.6.3 Generation quality (HierGen / RecGen / rec_win)
+
+NLL (nats / byte, fp32) on 32 validation windows, with the first 128 bytes as the prompt and the next 384 bytes as forced tokens. Agreement is the fraction of 128 greedily generated bytes (16 windows) that equal HierGen's. Mean (range) over 3 seeds.
+
+| Model | Teacher forcing | HierGen | RecGen | rec_win | Agreement RecGen | Agreement rec_win |
+|---|---|---|---|---|---|---|
+| PHOTON default | 2.265 (2.261–2.269) | 2.265 (same) | 2.604 (2.521–2.720) | — | 0.59 (0.54–0.64) | — |
+| PHOTON G(2) input = X(1) | 1.287 (1.280–1.294) | 1.287 (same) | **3.865** (3.732–4.040) | 2.011 (2.010–2.013) | 0.11 (0.11–0.12) | 0.19 (0.19–0.20) |
+
+- For both variants HierGen's logits matched teacher forcing (max difference ≤ 3.7e-5, fp32).
+- **RecGen of the G(2) input = X(1) variant breaks down badly** (1.287 → 3.865). In training G^(2) receives the encoder-side X^(1), but in RecGen it receives X̂^(1). For this variant L_rec is about 0.9 (section 3.5 of the first run), so X̂^(1) is no substitute for X^(1). This is consistent with RecGen's premise (recursive consistency) not holding.
+- Our rec_win (level-1 encoder within the meta-context only) gives 2.011: better than RecGen, but far from HierGen (1.287).
+- Samples (greedy, seed 0, continuing the first 128 bytes of the validation data): HierGen `, and the strongest and state , and the state of the state of …`, RecGen `, anand and alitanitanitan ) ) . ) , ) …`, rec_win `, and the state ory . = = = = = = The ste state of …`.
+
+#### 3.6.4 KV cache (measured = formula)
+
+![KV and speed of the G(2) input = X(1) variant](../img/en/photon_gpu_enc_decode.png)
+
+KV held after a prompt of 8,192 + 128 generated tokens, B = 1 (global + peak local, bf16).
+
+| Procedure | KV elements | KiB | vs. vanilla | vs. Block |
+|---|---|---|---|---|
+| Vanilla Transformer | 42,598,400 | 83,200 | 1 | 8.0× |
+| Block Transformer | 5,337,600 | 10,425 | 1/8.0 | 1 |
+| PHOTON default HierGen | 3,334,400 | 6,512.5 | 1/12.8 | 1/1.6 |
+| PHOTON default RecGen | 672,000 | 1,312.5 | 1/63.4 | 1/7.9 |
+| G(2) input = X(1) HierGen | 3,340,800 | 6,525 | 1/12.8 | 1/1.6 |
+| G(2) input = X(1) RecGen | 672,000 | 1,312.5 | 1/63.4 | 1/7.9 |
+| G(2) input = X(1) rec_win | 682,240 | 1,332.5 | 1/62.4 | 1/7.8 |
+
+- **Measured = formula at all 62 points (× 3 processes)**: 3 processes × B = 1, 16, 64 × P = 512, 2,048, 8,192 (vanilla at B = 64, P = 8,192 was not measured because it exceeded 8 GB in the first run).
+- The G(2) input = X(1) HierGen has twice the default's local KV (it holds the G^(2) and G^(1) local caches at the same time: 12,800 vs. 6,400 elements), but the global KV (level-1 + level-2 encoders) dominates, so the totals are almost equal.
+
+#### 3.6.5 Decode speed (3 separate processes)
+
+Method: as in the first run (bf16, random prompt, only the greedy generation of 128 tokens after the prefill, `torch.cuda.synchronize()` before each timestamp, 2 warm-ups, 3 timed runs). This was repeated **in 3 separate processes** (shifting the measurement order per process); the table gives the mean and range of the per-process means. Tokens / s:
+
+| B | P | Vanilla | Block | Default HierGen | Default RecGen | X(1) HierGen | X(1) RecGen | X(1) rec_win |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 8,192 | 165 (151–180) | 242 (224–263) | 367 (344–402) | 431 (396–474) | 364 (329–403) | 428 (373–476) | 357 (321–400) |
+| 16 | 2,048 | 2,073 (1,926–2,148) | 3,681 (3,268–3,930) | 5,667 (5,200–5,944) | 7,188 (6,736–7,480) | 5,887 (5,272–6,269) | 7,098 (6,586–7,433) | 6,133 (5,771–6,436) |
+| 16 | 8,192 | 624 (618–628) | 3,770 (3,630–3,854) | 5,900 (5,539–6,605) | 6,460 (5,854–6,991) | 5,604 (5,423–5,703) | 6,666 (5,965–7,184) | 5,451 (5,265–5,573) |
+| 64 | 2,048 | 2,466 (2,457–2,476) | 15,547 (15,168–16,005) | 22,930 (22,345–23,556) | 27,315 (26,227–28,690) | 22,905 (22,572–23,283) | 27,694 (27,117–28,584) | 24,236 (23,469–24,978) |
+| 64 | 8,192 | (not measured) | 13,278 (12,938–13,519) | 22,039 (21,141–23,586) | 25,400 (23,657–26,276) | 22,367 (21,524–23,721) | 25,952 (25,231–27,266) | 22,947 (22,511–23,597) |
+
+(All 62 points are in `second.genbench` of `docs/data/photon_gpu_results.json`.)
+
+- The G(2) input = X(1) HierGen was 1.5–1.7× faster than Block (B = 16 and 64, P = 2,048 and 8,192) and 2.2× (B = 1) to 9.3× (B = 64, P = 2,048) faster than vanilla, about the same as the default HierGen.
+- In these 3 processes, every per-process mean was within 17% of the 3-process mean (worst: Block at B = 1, P = 512); the "up to 3× on re-measurement" seen in the first run did not occur. As in the first run, B = 1 is bound by launch overhead from Python (independent of context length).
+
+#### 3.6.6 Answer: once quality is recovered, do the memory/speed advantages remain?
+
+- **Yes with HierGen** (at this scale and under this reading). The G(2) input = X(1) HierGen has the same quality as teacher forcing (test 1.827 ± 0.002 bits/byte), KV at 1/12.8 of vanilla and 1/1.6 of Block, and is 1.5–1.7× faster than Block.
+- However, **Block still has better quality** (1.734 ± 0.011), so a Pareto advantage over Block (better in both quality and efficiency) cannot be claimed.
+- **RecGen's large advantage (KV at 1/63 of vanilla) was not compatible with quality in this variant.** RecGen's premise, recursive consistency (X̂^(1) ≈ X^(1)), seems not to hold when training with α = 0. Whether training with α > 0 and a stopped target gradient (which weakened the collapse in the CPU version) changes this is not verified.
+
 ## 4. Comparison with the paper and the CPU version
 
 | Paper's claim / trend | CPU version | GPU version (simplified) | Verdict |
@@ -189,25 +280,26 @@ L_rec is measured on the full validation set (bf16 autocast); the rest on 1,024-
 | KV memory drops sharply | measured = formula; 1/12.8 and 1/63.4 | measured = formula at 36 points; 1/12.8 and 1/64.0 | **Matches** (ratios are set by the configuration) |
 | Throughput rises sharply (paper: 32.3–45.2× on H200) | 3.2–11.2× on CPU (B = 1) | 2.5–11.3× on GPU. B = 1 is launch-bound; the gap widens with large B and long contexts | **Direction matches.** Values vary a lot and cannot be compared with the paper's numbers |
 | Quality is lower than the vanilla Transformer (paper 600M: +0.29 nats/token) | +0.91 nats/char | +1.16 nats/byte | Direction matches; the gap is much larger |
-| Pareto advantage over Block Transformer | No (Block has better quality) | Default: no (gap widened). The G(2) input = X(1) variant narrows the gap to Block to 0.08 bits/byte, but Block is still better, and its speed was not measured | **Does not match** |
+| Pareto advantage over Block Transformer | No (Block has better quality) | Default: no (gap widened). The G(2) input = X(1) variant: gap to Block 0.093 bits/byte over 3 seeds (Block still better); its HierGen has 1/1.6 of Block's KV and 1.5–1.7× its speed | **Does not match** (efficiency: PHOTON, quality: Block) |
 | RecGen is 2.2–2.3× faster than HierGen (Table 4) | 0.98–1.72× | 1.11–1.66× | Smaller speedup than the paper |
 | Reconstruction loss converges to a small positive value (Table 3: 0.074) | collapses to 0 when the target gradient is not stopped | collapsed to 0 again (α = 0.3) | **Does not match** |
 | Smaller chunks give better quality (Table 6) | (8,4) best | (8,4) best ((8,4) does not use the global context) | Does not match |
 
 ## 5. What we learned and what we do not know
 
-What we learned (within a one-seed, simplified run):
+What we learned (within the simplified runs; the 4 main models of the second run have 3 seeds, everything else one seed):
 
 - The efficiency side (measured KV = formula; only the vanilla Transformer slows down with long contexts and large batches) follows the paper's direction on a GPU as well.
 - The quality mismatch did not disappear at the larger scale. Most of it is tied to our reading (simplification 5) that the level-2 decoder does not get real tokens back inside a meta-context. With the other reading, PHOTON's quality approaches Block's.
 - The reconstruction loss (with the target gradient not stopped) collapsed regardless of scale.
+- The quality ranking (vanilla < Block < G(2) input = X(1) < default) is the same over 3 seeds. The G(2) input = X(1) variant keeps the efficiency advantage with HierGen, but its quality breaks down with RecGen.
 
 What we do not know / not verified:
 
-- **Only one seed**, so we cannot tell how much of each difference is chance (in the CPU version, the main differences were well above seed variance).
-- Generation (HierGen/RecGen), speed and KV for the G(2) input = X(1) variant. RecGen discards the level-1 encoder KV, so under this reading RecGen's advantage may shrink (not verified).
+- α = 0.3 and the chunk lengths (2,2), (8,4) from the first run **still have one seed**, so we cannot tell how much of those differences is chance (the 4 main models got 3 seeds in the second run).
+- How to make RecGen of the G(2) input = X(1) variant compatible with quality (e.g. α > 0 with a stopped target gradient). Our rec_win also fell short of HierGen.
 - Varying R and the shift position. α > 0 with the target gradient stopped (in the CPU version this weakened the collapse).
-- Training to convergence (until the curves flatten). A comparison with matched training FLOPs.
+- Training to convergence (until the curves flatten); the curves were still falling at 4,000 steps. A comparison with matched training FLOPs.
 - The paper's scale (0.6B–1.2B), a subword tokenizer, the Pile. Downstream evaluation (HellaSwag etc.).
 - The cause of the speed variability (we suspect the CPU clock / power state, unverified). Measurements with less launch overhead (e.g. CUDA graphs).
 
@@ -240,3 +332,36 @@ python -m pytest tests/test_photon_gpu.py -q
 ```
 
 `speed_recheck` (the re-measurement in section 3.3) was obtained by calling `gpu_time_decode()` in a separate process and writing the values to `checkpoints/photon_gpu/recheck.json`; the commands above do not create it.
+
+Second run (section 3.6):
+
+```bash
+# 4 models × 3 seeds × 4,000 steps (about 40 min per seed on an RTX 4060 Laptop)
+for s in 0 1 2; do
+  python scripts/photon_gpu.py train --kind vanilla --seed $s --steps 4000 --tag 4k
+  python scripts/photon_gpu.py train --kind block --seed $s --steps 4000 --tag 4k
+  python scripts/photon_gpu.py train --kind photon --seed $s --steps 4000 --tag 4k
+  python scripts/photon_gpu.py train --kind photon --dec2_input enc --seed $s --steps 4000 --tag 4k
+done
+# speed and KV in 3 separate processes (about 2 min each); NLL and agreement per generation procedure
+for p in 0 1 2; do python scripts/photon_gpu.py genbench --tag 4k --proc $p; done
+python scripts/photon_gpu.py genquality --tag 4k --seeds 0 1 2
+python scripts/photon_gpu.py report
+```
+
+### Access violations when running the tests with the GPU build of torch
+
+Earlier, running the full test suite with the GPU build of torch (2.6.0+cu124) crashed the process with a native Windows access violation near `tests/test_photon.py` in 2 of 4 runs. This time we tried to isolate it under these conditions:
+
+| Condition | Runs | Result |
+|---|---|---|
+| Current code, `python -X faulthandler -m pytest` (`-q` ×2, `-v` ×8) | 10 | all 181 passed |
+| Current code, `python -m pytest -q` (same call as CI) | 6 | all 181 passed |
+| Previous commit (94ce0cf), with faulthandler | 6 | all 167 passed |
+| `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1` | 2 | all passed |
+| GPU idle (after training stopped), with faulthandler | 4 | all passed |
+| `CUDA_VISIBLE_DEVICES=-1` (CUDA hidden) | 1 | 164 passed, 17 skipped |
+
+- **It did not reproduce even once this time** (29 runs in total). Except for the 4 "GPU idle" runs, they were made while another training job was using the GPU. Since it did not reproduce, the test and the operation involved could not be identified. The cause is unknown.
+- One unrelated problem was found along the way: with `CUDA_VISIBLE_DEVICES=` (empty string), in this environment `torch.cuda.is_available()` stays True while `device_count()` is 0, so `train.py` saved a checkpoint on CUDA and `tests/test_scripts.py` failed 4 tests by loading it without `map_location`. Fixed by adding `map_location="cpu"` in the test (separate from the access violation).
+- Workaround if it appears again: run the GPU tests in a separate process (`python -m pytest tests/test_photon_gpu.py`, and the rest with `--ignore=tests/test_photon_gpu.py`). To investigate, run `python -X faulthandler -m pytest -v` to keep the failing test name and stack.

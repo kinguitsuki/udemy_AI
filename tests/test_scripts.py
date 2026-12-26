@@ -19,7 +19,7 @@ SMALL = ["--epochs", "2", "--d_model", "16", "--num_heads", "2", "--num_layers",
 
 def run_train(path: Path, *extra: str) -> tuple[list[dict], dict]:
     history = train.main([*SMALL, "--save_path", str(path), *extra])
-    return history, torch.load(path, weights_only=True)["model_state"]
+    return history, torch.load(path, weights_only=True, map_location="cpu")["model_state"]
 
 
 @pytest.mark.parametrize("task", ["generation", "sentiment", "summarization"])

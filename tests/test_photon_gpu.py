@@ -1,7 +1,8 @@
 """GPU 版の比較(scripts/photon_gpu.py)と、papers/photon.py の GPU・大規模向けの追加部分のテスト。
 
 CPU だけの環境(CI)でも動くもの:
-  - dec2_input="enc"(層 2 デコーダの入力の解釈を振る切り替え)の因果性と、生成が未実装であることの明示
+  - dec2_input="enc"(層 2 デコーダの入力の解釈を振る切り替え)の因果性、生成(hier / rec / rec_win)と教師強制の一致、
+    チャンク境界、KV の実測 = 理論式、RecGen で層 1 のエンコーダの KV を捨てること
   - 学習の中断 → 再開が、中断しない学習と同じ結果になる(チェックポイントの往復)
   - prepare → train → bench → analyze → report の通し(小さな偽のコーパス、CPU)
 GPU があるときだけ動くもの(skipif): デバイス互換、GPU 上の因果性、生成と教師強制の一致、KV の実測 = 理論式(bf16)
@@ -82,10 +83,62 @@ def test_dec2_enc_lets_previous_chunk_in_same_meta_context_reach():
         assert bool((d[4:16] > 1e-5).any()) == expect, mode
 
 
-def test_dec2_enc_generation_is_explicitly_not_implemented():
+@pytest.mark.parametrize("P", [0, 3, 4, 13, 16, 32])   # プロンプトの端: 層 1 チャンク(4)・メタ文脈(16)の境界とその前後
+def test_dec2_enc_hiergen_matches_teacher_forcing(P):
+    """"enc" の HierGen(再エンコードした X^(1) を G^(2) に戻す)は、教師強制の forward と同じロジットを出す。"""
     m = make("photon", dec2_input="enc")
-    with pytest.raises(NotImplementedError):
-        m.decode(tokens(T=16), 4)
+    idx = tokens(T=53)                                    # 53 = 3 メタ文脈 + 端数(最後のチャンクの途中で止まる)
+    _, logits, st = m.decode(idx[:, :P], idx.size(1) - P, forced=idx[:, P:], mode="hier")
+    with torch.no_grad():
+        full = m(idx)
+    assert torch.allclose(logits, full[:, P:], atol=1e-5)
+    th = kv_elements_formula("photon", m.cfg, idx.size(1), idx.size(0), "hier")
+    assert st["global_kv"] == th["global_kv"] and st["local_kv_peak"] == th["local_kv_peak"]
+    assert st["enc1_kv"] > 0                              # HierGen は層 1 のエンコーダの KV を全文脈ぶん持つ
+
+
+def test_dec2_enc_free_greedy_generation_is_consistent_with_teacher_forcing():
+    """強制なしの貪欲生成の結果を、教師強制の forward にもう一度通すと、各位置の argmax が生成したトークンと一致する。"""
+    m = make("photon", dec2_input="enc")
+    prompt = tokens(T=11)
+    gen, logits, _ = m.decode(prompt, 37, mode="hier")
+    with torch.no_grad():
+        full = m(torch.cat([prompt, gen], 1))[:, prompt.size(1):]
+    assert torch.equal(full.argmax(-1), gen)
+    assert torch.allclose(logits, full, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["rec", "rec_win"])
+def test_dec2_enc_recgen_discards_layer1_cache_and_kv_matches_formula(mode):
+    """RecGen(と当方の rec_win)は prefill の後に層 1 のエンコーダの KV を捨てる。大域 KV は層 2 だけ。局所は文脈長に依らない。"""
+    m = make("photon", dec2_input="enc")
+    peaks = []
+    for P, n in ((5, 40), (21, 140)):
+        _, _, st = m.decode(tokens(T=P), n, mode=mode)
+        th = kv_elements_formula("photon", m.cfg, P + n, 2, mode)
+        assert st["global_kv"] == th["global_kv"] and st["local_kv_peak"] == th["local_kv_peak"]
+        assert st["enc1_kv"] == 0 and st["global_kv"] == st["enc2_kv"]
+        peaks.append(st["local_kv_peak"])
+    assert peaks[0] == peaks[1]
+
+
+def test_dec2_enc_recgen_variants_agree_with_hier_where_they_should():
+    """プロンプトなし: 最初の層 1 チャンク(4 トークン)は 3 手順とも同じ(条件は開始潜在だけ)。
+    rec_win は最初のメタ文脈(16 トークン)の中では、窓の層 1 エンコーダ = 全文脈のエンコーダなので HierGen と一致し、
+    次のメタ文脈から離れる。rec は 2 つ目の層 1 チャンクから離れる(X^(1) の代わりに X̂^(1) を戻すため)。"""
+    m = make("photon", dec2_input="enc")
+    idx = tokens(T=48)
+    empty = idx[:, :0]
+    _, lh, _ = m.decode(empty, 48, forced=idx, mode="hier")
+    _, lr, _ = m.decode(empty, 48, forced=idx, mode="rec")
+    _, lw, _ = m.decode(empty, 48, forced=idx, mode="rec_win")
+    assert torch.allclose(lr[:, :4], lh[:, :4], atol=1e-5) and not torch.allclose(lr[:, 4:8], lh[:, 4:8], atol=1e-4)
+    assert torch.allclose(lw[:, :16], lh[:, :16], atol=1e-5) and not torch.allclose(lw[:, 16:], lh[:, 16:], atol=1e-4)
+
+
+def test_rec_win_requires_dec2_enc():
+    with pytest.raises(ValueError):
+        make("photon").decode(tokens(T=16), 4, mode="rec_win")
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +191,16 @@ def test_gpu_script_quick_end_to_end_on_cpu(workdir, tmp_path):
     pg.train_one("photon", 0, workdir, True, "cpu", dec2="enc")
     b = pg.bench(workdir, True, "cpu")
     assert all(r["kv_match"] for r in b["throughput"])
+    for seed in (0, 1):                                   # 2 回目の実験(複数シード・tag 付き)の通し
+        for key, (kind, dec2) in pg.MODEL_KEYS.items():
+            pg.train_one(kind, seed, workdir, True, "cpu", dec2=dec2, tag=pg.SECOND_TAG)
+    for proc in (0, 1):
+        gb = pg.genbench(workdir, True, "cpu", pg.SECOND_TAG, proc)
+        assert all(r["kv_match"] for r in gb["rows"])
+        assert {r["variant"] for r in gb["rows"]} == {pg.gen_label(k, m) for k, m in pg.GEN_VARIANTS}
+    gq = pg.genquality(workdir, True, "cpu", pg.SECOND_TAG, [0, 1])
+    enc0 = gq["runs"][pg.main_names(0, pg.SECOND_TAG)["photon_enc"]]
+    assert abs(enc0["nll_hier"] - enc0["nll_teacher"]) < 1e-4 and "nll_rec_win" in enc0
     an = pg.analyze(workdir, True, "cpu")
     assert "global_swap_delta_nll" in an["runs"]["photon_c4x4_a0_r2_enc_s0"]
     assert "nll_rec" not in an["runs"]["photon_c4x4_a0_r2_enc_s0"]          # enc は生成しない
@@ -149,6 +212,12 @@ def test_gpu_script_quick_end_to_end_on_cpu(workdir, tmp_path):
         assert (out / "img" / f"photon_gpu_{name}.png").exists()
         assert (out / "img" / "en" / f"photon_gpu_{name}.png").exists()
     assert R["runs"]["vanilla_s0"]["full_test"]["val_bpb"] > 0
+    sec = R["second"]
+    assert sec["seeds"]["photon_enc"]["n"] == 2 and sec["seeds"]["vanilla"]["test"]["std"] is not None
+    assert sec["genbench"]["n_procs"] == 2 and all(r["kv_match"] for r in sec["genbench"]["rows"])
+    for name in ("seeds", "enc_decode"):
+        assert (out / "img" / f"photon_gpu_{name}.png").exists()
+        assert (out / "img" / "en" / f"photon_gpu_{name}.png").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -174,9 +243,10 @@ def test_cuda_causality(kind):
 
 
 @cuda
-@pytest.mark.parametrize("kind,mode", [("vanilla", None), ("block", None), ("photon", "hier")])
-def test_cuda_incremental_decode_matches_teacher_forcing(kind, mode):
-    m = make(kind, "cuda")
+@pytest.mark.parametrize("kind,mode,dec2", [("vanilla", None, "self"), ("block", None, "self"),
+                                           ("photon", "hier", "self"), ("photon", "hier", "enc")])
+def test_cuda_incremental_decode_matches_teacher_forcing(kind, mode, dec2):
+    m = make(kind, "cuda", dec2_input=dec2)
     idx = tokens(T=40, device="cuda")
     P = 13
     kw = {"mode": mode} if mode else {}
@@ -187,9 +257,12 @@ def test_cuda_incremental_decode_matches_teacher_forcing(kind, mode):
 
 
 @cuda
-@pytest.mark.parametrize("kind,mode", [("vanilla", None), ("block", None), ("photon", "hier"), ("photon", "rec")])
-def test_cuda_bf16_kv_formula_matches_measured_and_timing_is_synced(kind, mode):
-    m = make(kind, "cuda").to(torch.bfloat16)
+@pytest.mark.parametrize("kind,mode,dec2", [("vanilla", None, "self"), ("block", None, "self"),
+                                           ("photon", "hier", "self"), ("photon", "rec", "self"),
+                                           ("photon", "hier", "enc"), ("photon", "rec", "enc"),
+                                           ("photon", "rec_win", "enc")])
+def test_cuda_bf16_kv_formula_matches_measured_and_timing_is_synced(kind, mode, dec2):
+    m = make(kind, "cuda", dec2_input=dec2).to(torch.bfloat16)
     P, n, B = 21, 40, 3
     kw = {"mode": mode} if mode else {}
     tm = {}

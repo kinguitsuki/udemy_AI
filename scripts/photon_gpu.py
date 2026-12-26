@@ -15,6 +15,10 @@ CPU 版(scripts/photon_compare.py、約 140 万パラメータ・リポジトリ
   python scripts/photon_gpu.py bench                                     # デコード速度・KV・ピークメモリ
   python scripts/photon_gpu.py analyze                                   # RecGen/HierGen・潰れの診断
   python scripts/photon_gpu.py report                                    # docs/data/photon_gpu_results.json と図
+複数シード・長め学習(2 回目の実験):
+  python scripts/photon_gpu.py train --kind photon --dec2_input enc --seed 1 --steps 4000 --tag 4k
+  python scripts/photon_gpu.py genbench --tag 4k --proc 0                # 別プロセスで 3 回(--proc 0,1,2)
+  python scripts/photon_gpu.py genquality --tag 4k --seeds 0 1 2         # 生成手順ごとの NLL・一致率
 """
 from __future__ import annotations
 
@@ -386,7 +390,7 @@ def analyze(workdir: Path, quick: bool, device: str) -> dict:
             r["x1_mean_cos"] = float((Xn @ Xn.T).mean())                 # 1 に近いほど、どの位置でも同じベクトル
             r["rec_1mcos"] = float((1 - F.cosine_similarity(Xhat1, X1, dim=-1)).mean())
             r["base_nll"], r["global_swap_delta_nll"] = _swap_delta(m, xs, "encoder2")
-            if run["dec2_input"] == "self":
+            if run["dec2_input"] == "self":              # "enc" の生成は genquality で測る(2 回目の実験)
                 x = val[:n_win, :pl + 3 * gl]
                 prompt, rest = x[:, :pl], x[:, pl:]
                 for mode in ("hier", "rec"):
@@ -416,6 +420,181 @@ def analyze(workdir: Path, quick: bool, device: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 2 回目の実験: dec2_input="enc" の生成・速度・KV と、複数シード
+# ---------------------------------------------------------------------------
+
+# (モデルの鍵, 生成手順)。photon_enc は層 2 デコーダの入力 = エンコーダ側 X^(1) の版
+GEN_VARIANTS = [("vanilla", None), ("block", None), ("photon", "hier"), ("photon", "rec"),
+                ("photon_enc", "hier"), ("photon_enc", "rec"), ("photon_enc", "rec_win")]
+MODEL_KEYS = {"vanilla": ("vanilla", "self"), "block": ("block", "self"), "photon": ("photon", "self"),
+              "photon_enc": ("photon", "enc")}
+
+
+def main_names(seed: int, tag: str) -> dict:
+    """4 つの主要モデルの実行名。"""
+    return {k: run_name(kind, seed, dec2=dec2, tag=tag) for k, (kind, dec2) in MODEL_KEYS.items()}
+
+
+def gen_label(key, mode):
+    return key if mode is None else f"{key}_{mode}"
+
+
+def genbench(workdir: Path, quick: bool, device: str, tag: str, proc: int, seed: int = 0) -> dict:
+    """デコード速度と KV(実測と式)を、7 通りの生成で測る。1 回の呼び出し = 1 プロセスぶん。
+
+    再現性を見るため、別のプロセスで --proc 0,1,2 と 3 回呼ぶ。プロセスごとに測る順番をずらす(順番の影響を減らす)。
+    各点: 暖機 2 回(短い入力・同じ大きさの入力)→ 3 回測定。時刻の前に CUDA を同期する(papers/photon.py の _now)。
+    """
+    runs = load_runs(workdir)
+    names = main_names(seed, tag)
+    models = {k: load_model(workdir, runs[v], device) for k, v in names.items()}
+    if quick:
+        grid, n_new, repeats = [(1, 64), (2, 64)], 16, 2
+    else:
+        grid = [(1, 512), (1, 2048), (1, 8192), (16, 512), (16, 2048), (16, 8192), (64, 512), (64, 2048), (64, 8192)]
+        n_new, repeats = 128, 3
+    order = GEN_VARIANTS[proc % len(GEN_VARIANTS):] + GEN_VARIANTS[:proc % len(GEN_VARIANTS)]
+    rows = []
+    for B, P in grid:
+        for key, mode in order:
+            m = models[key]
+            kind = MODEL_KEYS[key][0]
+            th = kv_elements_formula(kind, m.cfg, P + n_new, B, mode or "rec")
+            row = {"variant": gen_label(key, mode), "batch": B, "prompt_len": P, "n_new": n_new, "proc": proc,
+                   "theory_global_kv": th["global_kv"], "theory_local_kv_peak": th["local_kv_peak"]}
+            if key == "vanilla" and B * P >= 64 * 8192 and not quick:
+                # 1 回目の測定で、ピークメモリの増分が 14.4 GiB(GPU 8 GB を超え、共有メモリにあふれた)。速度比較に使えないので測らない
+                row["skipped"] = "exceeds 8 GB GPU memory (first run: +14.4 GiB peak)"
+            else:
+                try:
+                    row.update(gpu_time_decode(m, P, n_new, B, repeats, mode, device))
+                    row["kv_match"] = (row["measured_global_kv"] == th["global_kv"]
+                                       and row["measured_local_kv_peak"] == th["local_kv_peak"])
+                except torch.cuda.OutOfMemoryError:
+                    row["oom"] = True
+                    torch.cuda.empty_cache()
+            rows.append(row)
+            msg = row.get("skipped") or ("OOM" if row.get("oom") else
+                                         f"{row['tokens_per_s_mean']:9.1f}±{row['tokens_per_s_std']:.1f} tok/s "
+                                         f"KV={row['measured_global_kv']:,}+{row['measured_local_kv_peak']:,} "
+                                         f"match={row['kv_match']}")
+            print(f"[genbench p{proc}] B={B} P={P} {row['variant']:<20} {msg}", flush=True)
+    res = {"proc": proc, "seed": seed, "tag": tag, "torch": torch.__version__,
+           "device": torch.cuda.get_device_name() if device == "cuda" else "cpu", "dtype": "bfloat16",
+           "repeats": repeats, "warmup": 2, "rows": rows,
+           "kv_T": [2 ** k for k in range(8, 15)],
+           "kv_curve": {gen_label(k, md): [kv_elements_formula(MODEL_KEYS[k][0], models[k].cfg, T, 1, md or "rec")["total"]
+                                           for T in [2 ** k2 for k2 in range(8, 15)]] for k, md in GEN_VARIANTS}}
+    (workdir / f"genbench_{tag}_p{proc}.json").write_text(json.dumps(res, indent=1))
+    return res
+
+
+@torch.no_grad()
+def genquality(workdir: Path, quick: bool, device: str, tag: str, seeds: list[int]) -> dict:
+    """生成手順ごとの NLL(強制トークン)と、貪欲生成の一致率(fp32)。
+
+    検証データの n_win 窓で、先頭 pl バイトをプロンプト、続く fl バイトを強制トークンとして与え、
+    各手順のロジットの NLL を測る。教師強制(一括の forward)の同じ範囲の NLL も並べる(HierGen はこれと一致するはず)。
+    """
+    runs = load_runs(workdir)
+    seq = 64 if quick else 1024
+    val = windows(load_split(workdir, "valid", quick), seq).to(device)
+    n_win, pl, fl, gl = (4, 16, 32, 16) if quick else (32, 128, 384, 128)
+    x = val[:n_win, :pl + fl]
+    prompt, rest = x[:, :pl], x[:, pl:]
+    out = {}
+    for seed in seeds:
+        for key in ("photon", "photon_enc"):
+            name = main_names(seed, tag)[key]
+            if name not in runs:
+                continue
+            m = load_model(workdir, runs[name], device, torch.float32)
+            full = m(x)[:, pl:]
+            r = {"seed": seed, "key": key, "nll_teacher": float(F.cross_entropy(full.flatten(0, 1), rest.flatten()))}
+            modes = ["hier", "rec"] + (["rec_win"] if key == "photon_enc" else [])
+            greedy = {}
+            for mode in modes:
+                _, logits, _ = m.decode(prompt, fl, forced=rest, mode=mode)
+                r[f"nll_{mode}"] = float(F.cross_entropy(logits.flatten(0, 1), rest.flatten()))
+                if mode == "hier":
+                    r["hier_vs_teacher_max_abs_logit_diff"] = float((logits - full).abs().max())
+                greedy[mode], _, _ = m.decode(val[:16, :pl], gl, mode=mode)
+            for mode in modes[1:]:
+                r[f"greedy_agree_{mode}_vs_hier"] = float((greedy[mode] == greedy["hier"]).float().mean())
+            out[name] = r
+            print(f"[genquality] {name} {r}", flush=True)
+    # 生成例(seed の最初、HierGen / RecGen / rec_win、貪欲法)
+    def dec(t):
+        return bytes(t.tolist()).decode("utf-8", errors="replace")
+
+    samples = {"prompt": dec(val[0, :128])}
+    name = main_names(seeds[0], tag)["photon_enc"]
+    if name in runs:
+        m = load_model(workdir, runs[name], device, torch.float32)
+        for mode in ("hier", "rec", "rec_win"):
+            samples[f"photon_enc_{mode}"] = dec(m.generate(val[:1, :128], 32 if quick else 192, mode=mode)[0, 128:])
+    res = {"runs": out, "samples": samples, "n_windows": n_win, "prompt_len": pl, "forced_len": fl, "greedy_len": gl,
+           "greedy_windows": 16}
+    (workdir / f"genquality_{tag}.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
+    return res
+
+
+def seed_summary(runs: dict, tag: str) -> dict:
+    """主要 4 モデルの、シードをまたいだテスト/検証 bits/バイト(平均・標準偏差・範囲)。"""
+    out = {}
+    for key, (kind, dec2) in MODEL_KEYS.items():
+        rs = [r for r in runs.values() if r.get("tag") == tag and r["kind"] == kind
+              and (kind != "photon" or (r.get("dec2_input") == dec2 and r["c1"] == 4 and r["c2"] == 4
+                                        and not r["alpha"]))]
+        if not rs:
+            continue
+        rs.sort(key=lambda r: r["seed"])
+        d = {"seeds": [r["seed"] for r in rs], "n": len(rs), "steps": rs[0]["hparams"]["steps"],
+             "params": rs[0]["params"], "train_minutes": [r["train_seconds"] / 60 for r in rs]}
+        for split in ("test", "valid"):
+            v = [r[f"full_{split}"]["val_bpb"] for r in rs]
+            d[split] = {"values": v, "mean": statistics.mean(v), "std": statistics.stdev(v) if len(v) > 1 else None,
+                        "min": min(v), "max": max(v)}
+        out[key] = d
+    return out
+
+
+def genbench_summary(workdir: Path, tag: str) -> dict | None:
+    """別プロセスの genbench をまとめる。各点: プロセスごとの平均の、平均と範囲。"""
+    files = sorted(workdir.glob(f"genbench_{tag}_p*.json"))
+    if not files:
+        return None
+    procs = [json.loads(f.read_text()) for f in files]
+    table = {}
+    for pr in procs:
+        for r in pr["rows"]:
+            k = (r["variant"], r["batch"], r["prompt_len"])
+            t = table.setdefault(k, {"variant": r["variant"], "batch": r["batch"], "prompt_len": r["prompt_len"],
+                                     "n_new": r["n_new"], "theory_global_kv": r["theory_global_kv"],
+                                     "theory_local_kv_peak": r["theory_local_kv_peak"], "proc_means": [],
+                                     "kv_match": [], "measured_global_kv": None, "measured_local_kv_peak": None,
+                                     "peak_extra_mib": []})
+            if r.get("skipped"):
+                t["skipped"] = r["skipped"]
+                continue
+            if r.get("oom"):
+                t["oom"] = True
+                continue
+            t["proc_means"].append(r["tokens_per_s_mean"])
+            t["kv_match"].append(r["kv_match"])
+            t["measured_global_kv"], t["measured_local_kv_peak"] = r["measured_global_kv"], r["measured_local_kv_peak"]
+            t["peak_extra_mib"].append(r["peak_extra_mib"])
+    rows = []
+    for t in table.values():
+        pm = t["proc_means"]
+        if pm:
+            t.update(tps_mean=statistics.mean(pm), tps_min=min(pm), tps_max=max(pm), kv_match=all(t["kv_match"]))
+        rows.append(t)
+    return {"n_procs": len(procs), "repeats": procs[0]["repeats"], "rows": rows, "kv_T": procs[0]["kv_T"],
+            "kv_curve": procs[0]["kv_curve"], "device": procs[0]["device"], "torch": procs[0]["torch"]}
+
+
+# ---------------------------------------------------------------------------
 # 集計と図
 # ---------------------------------------------------------------------------
 
@@ -437,18 +616,34 @@ def aggregate(workdir: Path) -> dict:
     b = json.loads((workdir / "bench.json").read_text())
     an = json.loads((workdir / "analyze.json").read_text())
     info = json.loads((workdir / "data" / "info.json").read_text())
-    slim = {k: {kk: v.get(kk) for kk in ("kind", "c1", "c2", "alpha", "rec_stop_grad", "r", "dec2_input", "params",
+    slim = {k: {kk: v.get(kk) for kk in ("kind", "seed", "tag", "c1", "c2", "alpha", "rec_stop_grad", "r", "dec2_input", "params",
                                           "train_seconds", "tokens_seen", "final", "full_valid", "full_test",
                                           "peak_mem_gib", "curve")} for k, v in runs.items()}
     any_run = next(iter(runs.values()))
-    return {"note": "簡易版: 約 1,000 万パラメータ・1 シード・各 3,000 ステップ(約 4,900 万バイト)。"
-                    "論文(6億〜12億パラメータ・Pile・H200)の数値の再現ではない。1 シードなので誤差は出せない。",
+    return {"note": "簡易版: 約 1,000 万パラメータ。1 回目(runs のうち tag なし)は 1 シード・各 3,000 ステップ。"
+                    "2 回目(tag='4k'、second)は主要 4 モデル × 3 シード × 4,000 ステップ。"
+                    "論文(6億〜12億パラメータ・Pile・H200)の数値の再現ではない。",
             "corpus": info, "hparams": any_run["hparams"], "model_base": FULL_MODEL, "device": any_run["device"],
             "torch": any_run["torch"], "runs": slim, "main": MAIN, "bench": b, "analyze": an,
-            "total_train_minutes": sum(v["train_seconds"] for v in runs.values()) / 60,
+            "total_train_minutes": sum(v["train_seconds"] for v in runs.values() if not v.get("tag")) / 60,
             # 速度の測り直し(別プロセス)。あれば載せる。GPU の B=1 のデコードは CPU 側の起動待ちに左右され、ばらつきが大きい
             "speed_recheck": (json.loads((workdir / "recheck.json").read_text(encoding="utf-8"))
-                              if (workdir / "recheck.json").exists() else None)}
+                              if (workdir / "recheck.json").exists() else None),
+            # 2 回目の実験(tag="4k"): 4 モデル × 複数シード × 4,000 ステップ、"enc" の生成・速度・KV
+            "second": second_experiment(workdir, runs, SECOND_TAG)}
+
+
+SECOND_TAG = "4k"
+
+
+def second_experiment(workdir: Path, runs: dict, tag: str) -> dict | None:
+    seeds = seed_summary(runs, tag)
+    if not seeds:
+        return None
+    gq = workdir / f"genquality_{tag}.json"
+    return {"tag": tag, "seeds": seeds, "genbench": genbench_summary(workdir, tag),
+            "genquality": json.loads(gq.read_text(encoding="utf-8")) if gq.exists() else None,
+            "train_minutes_total": sum(r["train_seconds"] for r in runs.values() if r.get("tag") == tag) / 60}
 
 
 def plot_all(R: dict, out_img: Path) -> list[Path]:
@@ -507,7 +702,7 @@ def plot_all(R: dict, out_img: Path) -> list[Path]:
         c = runs[R["main"]["block"]]["curve"]
         axes[1].plot([x["step"] for x in c], [x["val_bpb"] for x in c], color=COLORS["block"], alpha=0.6,
                      label=t["block_ref"])
-        lo = min(x["val_bpb"] for r in runs.values() for x in r["curve"])
+        lo = min(x["val_bpb"] for r in runs.values() if not r.get("tag") for x in r["curve"])   # 1 回目の実験だけ
         for ax, title in zip(axes, (t["curve_t"], t["ab_t"])):
             ax.set_xlabel(t["step"]); ax.set_ylabel(t["bpb"]); ax.set_title(title)
             ax.set_ylim(lo - 0.1, lo + 2.0); ax.legend(frameon=False)
@@ -592,20 +787,123 @@ def plot_all(R: dict, out_img: Path) -> list[Path]:
     return written
 
 
+# 2 回目の実験の図。色はモデル(族)、線の種類は生成手順
+SEC_COLORS = {"vanilla": "#257de0", "block": "#f47230", "photon": "#00b894", "photon_enc": "#c2307f"}
+SEC_STYLE = {None: "-", "hier": "--", "rec": "-", "rec_win": ":"}
+SEC_LABELS = {
+    "ja": {"vanilla": "通常の Transformer", "block": "Block Transformer(簡略版)", "photon": "PHOTON 既定",
+           "photon_enc": "PHOTON G(2) 入力 = X(1)"},
+    "en": {"vanilla": "Vanilla Transformer", "block": "Block Transformer (simplified)", "photon": "PHOTON default",
+           "photon_enc": "PHOTON G(2) input = X(1)"},
+}
+
+
+def _sec_label(lang, variant):
+    for key in ("photon_enc", "photon", "vanilla", "block"):
+        if variant == key or variant.startswith(key + "_"):
+            mode = variant[len(key) + 1:] or None
+            name = {"hier": "HierGen", "rec": "RecGen", "rec_win": "rec_win"}.get(mode, "")
+            return key, mode, (SEC_LABELS[lang][key] + (f" {name}" if name else ""))
+    raise KeyError(variant)
+
+
+def plot_second(R: dict, out_img: Path) -> list[Path]:
+    sec = R.get("second")
+    if not sec:
+        return []
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    runs, written = R["runs"], []
+    T = {"ja": {"c_t": "検証損失(平均、帯 = シード間の最小〜最大)", "s_t": "テスト損失(シードごと、横線 = 平均)",
+                "step": "学習ステップ", "bpb": "検証損失(bits / バイト)", "tb": "テスト損失(bits / バイト)",
+                "kv_t": "生成後の KV キャッシュ(B = 1、bf16、線 = 式、点 = 実測)", "ctx": "文脈長(トークン)",
+                "kvb": "KV(バイト)", "tp_t": "デコード速度(B = {b}、{n} プロセスの平均、ひげ = 範囲)",
+                "tps": "トークン / 秒", "prompt": "プロンプト長"},
+         "en": {"c_t": "Validation loss (mean, band = min–max over seeds)", "s_t": "Test loss (per seed, bar = mean)",
+                "step": "training step", "bpb": "validation loss (bits / byte)", "tb": "test loss (bits / byte)",
+                "kv_t": "KV cache after generation (B = 1, bf16, lines = formula, dots = measured)",
+                "ctx": "context length (tokens)", "kvb": "KV (bytes)",
+                "tp_t": "Decode throughput (B = {b}, mean of {n} processes, whiskers = range)",
+                "tps": "tokens / s", "prompt": "prompt length"}}
+    for lang in ("ja", "en"):
+        t = T[lang]
+        d = out_img if lang == "ja" else out_img / "en"
+        d.mkdir(parents=True, exist_ok=True)
+        # 1. 複数シード
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.3))
+        for i, (key, info) in enumerate(sec["seeds"].items()):
+            kind, dec2 = MODEL_KEYS[key]
+            curves = [runs[run_name(kind, s, dec2=dec2, tag=sec["tag"])]["curve"] for s in info["seeds"]]
+            steps = [c["step"] for c in curves[0]]
+            ys = np.array([[c["val_bpb"] for c in cv] for cv in curves])
+            col = SEC_COLORS[key]
+            axes[0].plot(steps, ys.mean(0), color=col, label=f"{SEC_LABELS[lang][key]} (n={info['n']})")
+            axes[0].fill_between(steps, ys.min(0), ys.max(0), color=col, alpha=0.18, linewidth=0)
+            v = info["test"]["values"]
+            axes[1].scatter([i] * len(v), v, color=col, s=64, zorder=3, edgecolor="white", linewidth=2)
+            axes[1].hlines(info["test"]["mean"], i - 0.25, i + 0.25, color=col, linewidth=2)
+        lo = min(x["test"]["min"] for x in sec["seeds"].values())
+        axes[0].set_ylim(lo - 0.1, lo + 2.2)
+        axes[0].set_xlabel(t["step"]); axes[0].set_ylabel(t["bpb"]); axes[0].set_title(t["c_t"])
+        axes[0].legend(frameon=False)
+        keys = list(sec["seeds"])
+        axes[1].set_xticks(range(len(keys)), [SEC_LABELS[lang][k].replace(" ", "\n", 1) for k in keys], fontsize=8)
+        axes[1].set_ylabel(t["tb"]); axes[1].set_title(t["s_t"]); axes[1].grid(axis="x", visible=False)
+        fig.tight_layout()
+        p = d / "photon_gpu_seeds.png"; fig.savefig(p, dpi=130); plt.close(fig); written.append(p)
+        # 2. "enc" の生成: KV と速度
+        gb = sec.get("genbench")
+        if not gb:
+            continue
+        rows = gb["rows"]
+        bs = sorted({r["batch"] for r in rows})
+        fig, axes = plt.subplots(1, 1 + len(bs), figsize=(5 * (1 + len(bs)), 4.4), squeeze=False)
+        ax = axes[0][0]
+        for v, ys in gb["kv_curve"].items():
+            key, mode, lab = _sec_label(lang, v)
+            ax.plot(gb["kv_T"], [y * 2 for y in ys], color=SEC_COLORS[key], linestyle=SEC_STYLE[mode], label=lab)
+            pts = [r for r in rows if r["variant"] == v and r["batch"] == 1 and r.get("measured_global_kv") is not None]
+            ax.scatter([r["prompt_len"] + r["n_new"] for r in pts],
+                       [(r["measured_global_kv"] + r["measured_local_kv_peak"]) * 2 for r in pts],
+                       color=SEC_COLORS[key], s=56, zorder=3, edgecolor="white", linewidth=2)
+        ax.set_xscale("log", base=2); ax.set_yscale("log")
+        ax.set_xlabel(t["ctx"]); ax.set_ylabel(t["kvb"]); ax.set_title(t["kv_t"], fontsize=9)
+        for ax, bb in zip(axes[0][1:], bs):
+            for v in gb["kv_curve"]:
+                key, mode, lab = _sec_label(lang, v)
+                pts = sorted([r for r in rows if r["variant"] == v and r["batch"] == bb and r.get("tps_mean")],
+                             key=lambda r: r["prompt_len"])
+                if not pts:
+                    continue
+                y = [r["tps_mean"] for r in pts]
+                err = [[r["tps_mean"] - r["tps_min"] for r in pts], [r["tps_max"] - r["tps_mean"] for r in pts]]
+                ax.errorbar([r["prompt_len"] for r in pts], y, yerr=err, color=SEC_COLORS[key],
+                            linestyle=SEC_STYLE[mode], marker="o", markersize=6, capsize=3, label=lab)
+            ax.set_xscale("log", base=2); ax.set_xlabel(t["prompt"]); ax.set_ylabel(t["tps"]); ax.set_ylim(bottom=0)
+            ax.set_title(t["tp_t"].format(b=bb, n=gb["n_procs"]), fontsize=9)
+        h, lab = axes[0][0].get_legend_handles_labels()
+        fig.legend(h, lab, loc="lower center", ncol=4, frameon=False, fontsize=9)
+        fig.tight_layout(rect=(0, 0.12, 1, 1))
+        p = d / "photon_gpu_enc_decode.png"; fig.savefig(p, dpi=130); plt.close(fig); written.append(p)
+    return written
+
+
 def report(workdir: Path, out: Path | None, quick: bool) -> dict:
     R = aggregate(workdir)
     json_dir = (out / "data") if out else ROOT / "docs" / "data"
     img_dir = (out / "img") if out else ROOT / "docs" / "img"
     json_dir.mkdir(parents=True, exist_ok=True)
     (json_dir / "photon_gpu_results.json").write_text(json.dumps(R, indent=1, ensure_ascii=False), encoding="utf-8")
-    for p in plot_all(R, img_dir):
+    for p in plot_all(R, img_dir) + plot_second(R, img_dir):
         print("[report] wrote", p)
     return R
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["prepare", "probe", "train", "bench", "analyze", "report"])
+    ap.add_argument("cmd", choices=["prepare", "probe", "train", "bench", "analyze", "report", "genbench",
+                                    "genquality"])
     ap.add_argument("--workdir", type=Path, default=WORKDIR)
     ap.add_argument("--data_dir", type=Path)
     ap.add_argument("--out", type=Path, default=None, help="JSON と図の出力先(省略時は docs/)")
@@ -621,6 +919,8 @@ def main(argv=None):
     ap.add_argument("--dec2_input", choices=["self", "enc"], default="self")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--proc", type=int, default=0, help="genbench: 何回目のプロセスか(測る順番をずらす)")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     a = ap.parse_args(argv)
     if a.cmd == "prepare":
         return prepare(a.data_dir, a.workdir)
@@ -633,6 +933,10 @@ def main(argv=None):
         return bench(a.workdir, a.quick, a.device)
     if a.cmd == "analyze":
         return analyze(a.workdir, a.quick, a.device)
+    if a.cmd == "genbench":
+        return genbench(a.workdir, a.quick, a.device, a.tag, a.proc, a.seed)
+    if a.cmd == "genquality":
+        return genquality(a.workdir, a.quick, a.device, a.tag, a.seeds)
     return report(a.workdir, a.out, a.quick)
 
 
