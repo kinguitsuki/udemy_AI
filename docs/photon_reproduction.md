@@ -97,7 +97,7 @@ ACL 2026 (Long Papers), pp.38365–38383([ACL Anthology](https://aclanthology.or
 
 | 項目 | 値 |
 |---|---|
-| コーパス | このリポジトリの英語の文書 5 ファイル(`README.en.md`、`docs/en/` の architecture・ml_fundamentals・onboarding・tutorial)。合計 114,870 文字、文字の種類 248。末尾 10%(11,487 文字)を検証用に、256 文字の重ならない窓 44 個で評価。SHA-256 の先頭 `975fe7ad49cd`(文書が変わると結果も変わる) |
+| コーパス | このリポジトリの英語の文書 5 ファイル(`README.en.md`、`docs/en/` の architecture・ml_fundamentals・onboarding・tutorial)。合計 114,870 文字、文字の種類 248。末尾 10%(11,487 文字)を検証用に、256 文字の重ならない窓 44 個で評価。SHA-256 の先頭 `975fe7ad49cd`(コミット `4af533a` 時点の内容。文書が変わると結果も変わるので、同じ条件で動かす方法は「8. 再現コマンド」を参照) |
 | モデル | 幅 D = 128、ヘッド 4、SwiGLU の中間 256、R = 2。通常 8 層 / Block 4+4(ブロック長 4)/ PHOTON 2+2+2+2(C1 = C2 = 4) |
 | パラメータ数(実測) | 通常 1,376,512 / Block 1,417,600(+3.0%)/ PHOTON 1,516,544(+10.2%)。PHOTON (2,2) 1,491,712、(8,4) 1,512,576 |
 | 学習 | 文脈長 256、バッチ 16、800 ステップ(約 330 万文字 ≒ 学習データ 32 周)、AdamW(lr 2e-3、β = (0.9, 0.95)、weight decay 0.1)、ウォームアップ 50 → コサインで 1 割まで、勾配クリップ 1.0。50 ステップごとに検証 |
@@ -224,6 +224,15 @@ B = 8:
 - シードは主実験で 3、チャンク長の感度で 2。標準偏差は少ないシードからの推定。
 
 ## 8. 再現コマンド
+
+学習データにしている文書は、測定のあとに編集されています。上の表と同じコーパスで動かすには、先に文書を測定時の版に戻します
+(5 ファイルをつないだ内容の SHA-256 が `975fe7ad49cd…` になることを確認済み)。
+
+```bash
+git checkout 4af533a -- README.en.md docs/en/architecture.md docs/en/ml_fundamentals.md docs/en/onboarding.md docs/en/tutorial.md
+# 実験が終わったら元に戻す
+git checkout HEAD -- README.en.md docs/en/architecture.md docs/en/ml_fundamentals.md docs/en/onboarding.md docs/en/tutorial.md
+```
 
 ```bash
 # テスト(数十秒)

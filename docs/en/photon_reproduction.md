@@ -101,7 +101,7 @@ All three models use the same building block (`_Block`) with the same width and 
 
 | Item | Value |
 |---|---|
-| Corpus | Five English documents of this repository (`README.en.md`; architecture, ml_fundamentals, onboarding, tutorial in `docs/en/`). 114,870 characters in total, 248 distinct characters. The last 10% (11,487 characters) is held out and evaluated as 44 non-overlapping windows of 256 characters. SHA-256 prefix `975fe7ad49cd` (results change if the documents change) |
+| Corpus | Five English documents of this repository (`README.en.md`; architecture, ml_fundamentals, onboarding, tutorial in `docs/en/`). 114,870 characters in total, 248 distinct characters. The last 10% (11,487 characters) is held out and evaluated as 44 non-overlapping windows of 256 characters. SHA-256 prefix `975fe7ad49cd` (the content as of commit `4af533a`; results change if the documents change, so see "8. How to reproduce" for running under the same conditions) |
 | Models | Width D = 128, 4 heads, SwiGLU hidden size 256, R = 2. Vanilla 8 layers / Block 4+4 (block length 4) / PHOTON 2+2+2+2 (C1 = C2 = 4) |
 | Parameters (measured) | Vanilla 1,376,512 / Block 1,417,600 (+3.0%) / PHOTON 1,516,544 (+10.2%). PHOTON (2,2) 1,491,712, (8,4) 1,512,576 |
 | Training | Context 256, batch 16, 800 steps (≈3.3M characters ≈ 32 passes over the training text), AdamW (lr 2e-3, β = (0.9, 0.95), weight decay 0.1), 50 warm-up steps → cosine down to 10%, gradient clipping 1.0. Validation every 50 steps |
@@ -228,6 +228,15 @@ B = 8:
 - Three seeds for the main experiment and two for the chunk-length sensitivity. Standard deviations are estimated from few seeds.
 
 ## 8. How to reproduce
+
+The documents used as training data were edited after the measurements. To run on the same corpus as the tables above, first restore them to the version that was measured
+(confirmed: the SHA-256 of the five files joined together starts with `975fe7ad49cd`).
+
+```bash
+git checkout 4af533a -- README.en.md docs/en/architecture.md docs/en/ml_fundamentals.md docs/en/onboarding.md docs/en/tutorial.md
+# restore them after the experiment
+git checkout HEAD -- README.en.md docs/en/architecture.md docs/en/ml_fundamentals.md docs/en/onboarding.md docs/en/tutorial.md
+```
 
 ```bash
 # tests (tens of seconds)

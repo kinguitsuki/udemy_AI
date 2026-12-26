@@ -5,6 +5,20 @@
 A learning project that implements the Transformer architecture from scratch in PyTorch.  
 You can study the three main families of NLP — GPT, BERT, and Seq2Seq — in a single repository.
 
+## Highlight: a small-scale reproduction of PHOTON
+
+I implemented **PHOTON**, a hierarchical autoregressive model (Ichikawa et al., ACL 2026), in PyTorch from the paper, and compared it with a vanilla Transformer and a simplified Block Transformer using the same data and the same number of steps (training compute was not matched).
+At a context of 8,256, the KV cache during generation is 1/12.8 (HierGen) and 1/63.4 (RecGen) of the vanilla Transformer's, and the measurements equal the formula. In exchange, **quality is much lower than the vanilla Transformer's** (best validation loss 1.640 → 2.549 nats / character).
+What matched the paper's claims, what did not, and every simplification are listed in **[A Small-Scale Reproduction and Comparison of PHOTON](docs/en/photon_reproduction.md)**.
+
+![KV cache during generation (lines = formula, points = measured)](docs/img/photon_kv_memory_en.png)
+
+> **Scale, and what is not verified**
+> - These are small character-level models of about 1.4M parameters (1.38M–1.52M), run on a CPU only. The main experiment uses 3 seeds and the chunk-length comparison uses 2. The training data is only about 110,000 characters of this repository's English documents
+> - **This is not the paper's scale (0.6B–1.2B parameters, the Pile, GPUs) and does not reproduce the paper's numbers.** Only the trends were examined
+> - Some results did not match. An advantage over Block Transformer was not confirmed (PHOTON is better in memory and speed, Block in quality), and in this setting the upper-level context contributes little to the predictions
+> - Speed on a GPU and the paper's quality evaluation (WikiText, HellaSwag, etc.) are not verified. Some parts follow my own interpretation because I could not check them against the paper's figures
+
 ## Supported Tasks
 
 | Task | Model | Architecture | Description |
@@ -74,7 +88,7 @@ In addition to the core Transformer, four papers are implemented at small scale,
 
 ```bash
 pip install -r requirements.txt pytest matplotlib
-pytest        # 82 tests (tens of seconds)
+pytest        # 149 tests (tens of seconds)
 ```
 
 Scope of verification: properties that hold even with random initialization (shapes, causality, masks, the ability to memorize, the papers' properties), plus stopping and context length in generation, data preprocessing, saving and loading checkpoints, and `train.py` and the demo running to the end.
@@ -155,6 +169,7 @@ udemy_AI/
 |------------|------|------|
 | [Onboarding guide for newcomers](docs/en/onboarding.md) | **Beginners / new team members** | Analogies for the concepts, hands-on exercises, and practice problems |
 | [Machine Learning & LLM Fundamentals](docs/en/ml_fundamentals.md) | **Complete ML beginners** | All the fundamentals, from tensors to the training loop, explained with numerical examples |
+| [Small-scale reproduction of PHOTON](docs/en/photon_reproduction.md) | Intermediate and above | Mapping between the paper and the code, list of simplifications, measurements, what matched the claims and what did not |
 | [Implementation summary](docs/en/implementation_summary.md) | Everyone | Structure, shapes, hyperparameters, measured tables and figures, differences from the papers, limitations |
 | [Architecture guide](docs/en/architecture.md) | Intermediate and above | Formulas, details of design decisions, and diagrams |
 | [Tutorial](docs/en/tutorial.md) | Everyone | Setup, usage examples, and troubleshooting |
