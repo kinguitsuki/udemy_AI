@@ -60,6 +60,14 @@ PHOTON は文脈を「粗い層の状態」として持つ(縦方向の走査)�
                  その X^(1) を G^(2) に戻す。KV は有界だが、学習時(全文脈を見る X^(1))とは入力が違う。最上位の更新は X̂^(1)。
      論文の付録 B は「HierGen と RecGen は同じトップダウンのデコーダを動かし、違うのは次の最上位入力の作り方だけ」と書く。
      "enc" の HierGen はデコーダがエンコーダ側の X^(1) に依存するので、この記述とはそのままでは両立しないように見える。
+     "enc" の RecGen が学習時と食い違う問題を減らすための、当方の修正案(どれも論文には無い。当方の推測):
+       "enc_hat"    : 学習時に G^(2) を 2 回通す。1 回目は X^(1) を入力にして X̂^(1) を作り、2 回目はその X̂^(1) を入力にする
+                      (RecGen が X̂^(1) を戻すのに合わせる)。α>0 の再構成損失と組み合わせて使う想定。
+       "enc_hat_sg" : 同上。2 回目の入力にする X̂^(1) の勾配を止める(stop-grad)。
+       "enc_local"  : 層 1 のエンコーダを、各メタ文脈の中だけで動かす(位置はメタ文脈ごとに 0 から)。G^(2) の入力と
+                      最上位への要約の両方に、この局所の X^(1) を使う。生成(mode="hier")は層 1 のエンコーダの KV を
+                      メタ文脈の中だけ(最大 C2 チャンク)持てばよく、大域 KV は層 2 だけ(RecGen と同じ大きさ)のまま、
+                      教師強制と厳密に一致する。層 1 のエンコーダが長い文脈を見なくなる代わりに、学習と生成の食い違いが無い。
   6. 層 1 のデコーダ G^(1) は、自分のチャンクの条件に X̂^(1)_h(同じ位置の層 2 デコーダ出力)を使う。
      ずらし(因果性のための「1 つ前」)は最上位層の X^(2)_{g-1}(と学習する開始潜在)で 1 回だけ入れる。
      論文の U_{g-1} という添字の、層ごとの具体的な扱いは本文から一意に読めなかったため、因果性を保つ最小の解釈を採った。
@@ -198,7 +206,12 @@ class ModelConfig:
     #   "self": 自分の出力 X̂^(1) を戻す(既定。メタ文脈の中では実トークンが層 2 のデコーダに入らない)
     #   "enc" : 1 つ前の層 1 チャンクのエンコーダ側の状態 X^(1) を戻す(教師強制。メタ文脈の中の前のチャンクの
     #           実トークンが、層 1 のエンコーダ経由で次のチャンクに届く)。生成は hier / rec / rec_win(簡略化 5 を参照)
+    #   "enc_hat" / "enc_hat_sg" / "enc_local": "enc" の RecGen の食い違いを減らす当方の修正案(簡略化 5 を参照)
     dec2_input: str = "self"
+
+
+DEC2_INPUTS = ("self", "enc", "enc_hat", "enc_hat_sg", "enc_local")
+ENC_INPUTS = DEC2_INPUTS[1:]          # G^(2) にエンコーダ側(または再構成)の状態を戻す版
 
 
 def _init_weights(module: nn.Module) -> None:
@@ -409,6 +422,8 @@ class PhotonLM(_LMBase):
         self.cfg = cfg
         D, C1, C2, R = cfg.d_model, cfg.c1, cfg.c2, cfg.r
         assert D % C1 == 0, "d_model は c1 で割り切れる必要があります(埋め込み D/C1 を C1 個連結して D にする)"
+        if cfg.dec2_input not in DEC2_INPUTS:
+            raise ValueError(f"dec2_input は {DEC2_INPUTS} のどれか: {cfg.dec2_input}")
         # --- 下から上(エンコーダ) ---
         self.emb_enc = nn.Embedding(cfg.vocab_size, D // C1)          # Embedder(d = D/C1)
         self.encoder1 = _Stack(D, cfg.n_enc1_layers, cfg.n_heads, cfg.d_ff, cfg.max_pos // C1 + 1)
@@ -440,6 +455,15 @@ class PhotonLM(_LMBase):
         """トークン (B, M1·C1) → 層 1 のチャンク要約 A^(1) (B, M1, D)。連結のチャンカー。"""
         B = tokens.size(0)
         return self.emb_enc(tokens).reshape(B, -1, self.cfg.d_model)
+
+    def encode1_local(self, units: Tensor) -> Tensor:
+        """dec2_input="enc_local": 層 1 のエンコーダを、メタ文脈(C2 チャンク)ごとに独立に動かす。
+
+        units (B, M1, D)、M1 は C2 の倍数。位置番号はメタ文脈ごとに 0 から(生成時の窓のキャッシュと同じ)。
+        """
+        B, M1, D = units.shape
+        C2 = self.cfg.c2
+        return self.encoder1(units.reshape(B * (M1 // C2), C2, D)).reshape(B, M1, D)
 
     def summarize2(self, x1: Tensor) -> Tensor:
         """層 1 の状態 (B, M2·C2, D) → 層 2 のチャンク要約 A^(2) (B, M2, D)。"""
@@ -489,11 +513,19 @@ class PhotonLM(_LMBase):
             idx = F.pad(idx, (0, pad))
         M1 = idx.size(1) // C1
         M2 = M1 // C2
-        X1 = self.encoder1(self.encode_units(idx))                                  # (B, M1, D)
+        dec2 = self.cfg.dec2_input
+        units = self.encode_units(idx)
+        X1 = self.encode1_local(units) if dec2 == "enc_local" else self.encoder1(units)   # (B, M1, D)
         X2 = self.encoder2(self.summarize2(X1))                                     # (B, M2, D)
         ctx2 = torch.cat([self.start2.expand(B, 1, D), X2[:, :-1]], dim=1)          # チャンク g の条件 = X^(2)_{g-1}
-        x1_prev = X1.reshape(B * M2, C2, D) if self.cfg.dec2_input == "enc" else None
-        Xhat1 = self._reconstruct1_train(ctx2.reshape(B * M2, D), x1_prev).reshape(B, M1, D)  # (B, M1, D)
+        ctx2 = ctx2.reshape(B * M2, D)
+        x1_prev = X1.reshape(B * M2, C2, D) if dec2 in ENC_INPUTS else None
+        Xhat1 = self._reconstruct1_train(ctx2, x1_prev)                             # (B·M2, C2, D)
+        if dec2 in ("enc_hat", "enc_hat_sg"):
+            # 修正案 (a): 1 回目の X̂^(1) を 2 回目の入力にする(RecGen が X̂^(1) を戻すのに合わせる。当方の推測)
+            first = Xhat1.detach() if dec2 == "enc_hat_sg" else Xhat1
+            Xhat1 = self._reconstruct1_train(ctx2, first)
+        Xhat1 = Xhat1.reshape(B, M1, D)
         tok_in = self.emb_dec(idx).view(B, M1, C1, D)[:, :, :C1 - 1]
         seq = torch.cat([self._expand(self.converter1, Xhat1), tok_in], dim=2).view(B * M1, R + C1 - 1, D)
         h = self.decoder1(seq)[:, R - 1:]
@@ -520,14 +552,20 @@ class PhotonLM(_LMBase):
         """mode="hier": HierGen(生成した単位を下から上へ再エンコードし、層 1・層 2 の両方の KV を伸ばす)
         mode="rec" : RecGen(prefill 後は層 1 の KV を捨て、層 2 だけを、デコーダ側の復元 X̂^(1) の要約で更新する)
         mode="rec_win": dec2_input="enc" のときだけ。RecGen + メタ文脈の中だけの層 1 エンコーダ(簡略化 5、論文には無い)
+        dec2_input="enc_local" の mode="hier" は、層 1 のエンコーダをメタ文脈の中だけで動かす(学習時と同じ)ので、
+        層 1 のエンコーダの KV は大域には残らない。"enc_hat(_sg)" の mode="hier" は G^(2) を 2 本のキャッシュで進める。
         """
-        enc = self.cfg.dec2_input == "enc"
+        dec2 = self.cfg.dec2_input
+        enc = dec2 in ENC_INPUTS
+        local1 = dec2 == "enc_local"
+        hat = dec2 in ("enc_hat", "enc_hat_sg")
         if mode not in ("hier", "rec", "rec_win"):
             raise ValueError(f"mode は 'hier' / 'rec' / 'rec_win': {mode}")
-        if mode == "rec_win" and not enc:
+        if mode == "rec_win" and dec2 != "enc":
             raise ValueError("mode='rec_win' は dec2_input='enc' のときだけ使えます")
         # G^(2) を 1 チャンクずつ進める(入力にエンコーダ側の X^(1) を戻す)か、先に C2 個まとめて復元するか
         incremental = enc and mode in ("hier", "rec_win")
+        use_win = mode == "rec_win" or (local1 and mode == "hier")   # メタ文脈の中だけの層 1 エンコーダを使うか
         t0 = _now(prompt)
         B, P = prompt.shape
         C1, C2, R, D = self.cfg.c1, self.cfg.c2, self.cfg.r, self.cfg.d_model
@@ -536,19 +574,24 @@ class PhotonLM(_LMBase):
         n_meta = P // Bm
         # 1 回だけの階層 prefill(プロンプトの完全なメタ文脈ぶん)
         if n_meta:
-            X1 = self.encoder1(self.encode_units(prompt[:, :n_meta * Bm]), cache1, 0)
+            units = self.encode_units(prompt[:, :n_meta * Bm])
+            X1 = self.encode1_local(units) if local1 else self.encoder1(units, cache1, 0)
             ctx2 = self.encoder2(self.summarize2(X1), cache2, 0)[:, -1]
         else:
             ctx2 = self.start2.expand(B, D)
-        if mode != "hier":
-            cache1 = None                                    # RecGen: 層 1 のエンコーダ側キャッシュを捨てる
+        if mode != "hier" or local1:
+            cache1 = None                                    # RecGen(と enc_local): 層 1 のエンコーダ側キャッシュを持たない
         t1 = _now(ctx2)
         t, out, logits_all, local_sizes = n_meta * Bm, [], [], []
         while len(out) < n_new:
             if incremental:
                 dcache = self.decoder2.new_cache()           # G^(2) の局所キャッシュ(メタ文脈の間だけ保持)
-                wcache = self.encoder1.new_cache() if mode == "rec_win" else None
-                xh = [self.decoder2(self._expand(self.converter2, ctx2), dcache, 0)[:, -1]]
+                wcache = self.encoder1.new_cache() if use_win else None
+                first = self._expand(self.converter2, ctx2)
+                xh = [self.decoder2(first, dcache, 0)[:, -1]]
+                if hat:                                      # 1 回目(入力 = X^(1))の G^(2) を別のキャッシュで進める
+                    acache = self.decoder2.new_cache()
+                    xa = [self.decoder2(first, acache, 0)[:, -1]]
             else:
                 Xhat1 = self.reconstruct1(ctx2, local_sizes)  # (B, C2, D): 実トークンに依らない
             x1_units = []
@@ -576,18 +619,24 @@ class PhotonLM(_LMBase):
                 held = lcache.numel()
                 if incremental:
                     held += dcache.numel() + (wcache.numel() if wcache is not None else 0)
+                    held += acache.numel() if hat else 0
                 local_sizes.append(held)
                 if len(out) == n_new and len(unit) < C1:
                     break
                 done = len(out) == n_new
-                if mode == "hier":                           # HierGen: 単位を下から上へ再エンコード
-                    a1 = self.encode_units(torch.stack(unit, 1))
-                    x1_units.append(self.encoder1(a1, cache1, cache1.length()))
+                x1 = None
+                if mode == "hier" and not local1:            # HierGen: 単位を下から上へ再エンコード
+                    x1 = self.encoder1(self.encode_units(torch.stack(unit, 1)), cache1, cache1.length())
+                elif use_win and (local1 or (u < C2 - 1 and not done)):
+                    # メタ文脈の中だけの層 1 エンコーダ(enc_local は学習時と同じ。rec_win は学習時とは違う)
+                    x1 = self.encoder1(self.encode_units(torch.stack(unit, 1)), wcache, wcache.length())
+                    local_sizes.append(dcache.numel() + wcache.numel())   # G^(1) の局所キャッシュはもう要らない
+                if mode == "hier":
+                    x1_units.append(x1)
                 if incremental and u < C2 - 1 and not done:  # 次の層 1 チャンクの条件を G^(2) で 1 歩作る
-                    if mode == "rec_win":                    # メタ文脈の中だけの層 1 エンコーダ(学習時とは違う)
-                        x1 = self.encoder1(self.encode_units(torch.stack(unit, 1)), wcache, wcache.length())
-                    else:
-                        x1 = x1_units[-1]
+                    if hat:                                  # 2 回目の入力 = 1 回目の出力 X̂^(1)_u(学習時と同じ)
+                        xa.append(self.decoder2(x1, acache, R + u)[:, -1])
+                        x1 = xa[u].unsqueeze(1)
                     xh.append(self.decoder2(x1, dcache, R + u)[:, -1])
                 if done and u < C2 - 1:
                     break
@@ -639,12 +688,19 @@ def kv_elements_formula(kind: str, cfg: ModelConfig, total_len: int, batch: int 
     elif kind == "photon":
         Bm = cfg.c1 * cfg.c2
         g2 = cfg.n_enc2_layers * per_pos * (total_len // Bm)
-        g1 = cfg.n_enc1_layers * per_pos * (total_len // cfg.c1) if mode == "hier" else 0
+        dec2 = cfg.dec2_input
+        g1 = cfg.n_enc1_layers * per_pos * (total_len // cfg.c1) if mode == "hier" and dec2 != "enc_local" else 0
         g = g1 + g2
         d2 = cfg.n_dec2_layers * per_pos * (cfg.r + cfg.c2 - 1)
         d1 = cfg.n_dec1_layers * per_pos * (cfg.r + cfg.c1 - 1)
-        if cfg.dec2_input == "enc" and mode in ("hier", "rec_win"):
-            local = d2 + d1 + (cfg.n_enc1_layers * per_pos * (cfg.c2 - 1) if mode == "rec_win" else 0)
+        w = cfg.n_enc1_layers * per_pos               # メタ文脈の中だけの層 1 エンコーダ: 1 チャンクあたり
+        if dec2 == "enc" and mode in ("hier", "rec_win"):
+            local = d2 + d1 + (w * (cfg.c2 - 1) if mode == "rec_win" else 0)
+        elif dec2 == "enc_local" and mode == "hier":
+            # 最後のチャンクを窓に入れる時点(G^(1) の局所キャッシュは不要)も含めた最大
+            local = max(d2 + d1 + w * (cfg.c2 - 1), d2 + w * cfg.c2)
+        elif dec2 in ("enc_hat", "enc_hat_sg") and mode == "hier":
+            local = 2 * d2 + d1                       # G^(2) の 1 回目・2 回目のキャッシュ + G^(1)
         else:
             local = max(d2, d1)
     else:

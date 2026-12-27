@@ -19,6 +19,11 @@ CPU 版(scripts/photon_compare.py、約 140 万パラメータ・リポジトリ
   python scripts/photon_gpu.py train --kind photon --dec2_input enc --seed 1 --steps 4000 --tag 4k
   python scripts/photon_gpu.py genbench --tag 4k --proc 0                # 別プロセスで 3 回(--proc 0,1,2)
   python scripts/photon_gpu.py genquality --tag 4k --seeds 0 1 2         # 生成手順ごとの NLL・一致率
+RecGen の修正案と、収束までの学習(3 回目の実験):
+  python scripts/photon_gpu.py train --kind photon --dec2_input enc_local --seed 0 --steps 4000 --tag 4k
+  python scripts/photon_gpu.py fixquality --names <実行名 ...>           # 修正案ごとの生成 NLL・再構成の診断
+  python scripts/photon_gpu.py train --kind vanilla --seed 0 --tag conv --schedule wsd --stable_cap 11000
+  python scripts/photon_gpu.py flops --tag conv                          # 学習 1 ステップの FLOPs(flop_counter)
 """
 from __future__ import annotations
 
@@ -38,6 +43,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from papers.photon import (
+    DEC2_INPUTS,
     ModelConfig,
     build_model,
     count_parameters,
@@ -53,6 +59,14 @@ FULL = {"seq_len": 1024, "batch": 16, "steps": 3000, "eval_every": 200, "eval_wi
         "warmup": 100, "weight_decay": 0.1, "ckpt_every": 500}
 QUICK = {"seq_len": 64, "batch": 4, "steps": 6, "eval_every": 3, "eval_windows": 4, "lr": 1e-3, "warmup": 2,
          "weight_decay": 0.1, "ckpt_every": 3}
+# 3 回目の実験(収束まで): WSD(ウォームアップ → 一定の学習率 → 線形に 1 割まで減衰)。
+# 一定の学習率のあいだ、検証損失の「直近 10% のステップでの相対改善」が plateau_tol 未満になった評価が
+# plateau_patience 回続いたら、または stable_cap ステップに達したら、減衰に入る(長さ = 減衰開始ステップ × decay_frac)。
+CONV = dict(FULL, steps=None, schedule="wsd", eval_every=250, eval_windows=256, ckpt_every=500, stable_cap=12000,
+            min_stable=3000, plateau_frac=0.1, plateau_tol=0.005, plateau_smooth=2, plateau_patience=2,
+            decay_frac=0.2, decay_min=1000)
+QUICK_CONV = dict(QUICK, steps=None, schedule="wsd", eval_every=2, stable_cap=10, min_stable=4, plateau_frac=0.1,
+                  plateau_tol=0.005, plateau_smooth=2, plateau_patience=2, decay_frac=0.2, decay_min=4)
 # 幅 384・ヘッド 6(ヘッド次元 64)・SwiGLU 1,024。層の総数を揃える: 通常 12 / Block 6+6 / PHOTON 3+3+3+3
 FULL_MODEL = {"d_model": 320, "n_heads": 5, "d_ff": 864, "n_layers": 8, "n_block_layers": 4, "n_token_layers": 4,
               "n_enc1_layers": 2, "n_enc2_layers": 2, "n_dec2_layers": 2, "n_dec1_layers": 2, "max_pos": 16384}
@@ -107,7 +121,7 @@ def sample_batch(train: torch.Tensor, batch: int, seq_len: int, gen: torch.Gener
 
 def run_name(kind: str, seed: int, c1=4, c2=4, alpha=0.0, sg=False, r=2, dec2="self", tag="") -> str:
     if kind == "photon":
-        name = f"photon_c{c1}x{c2}_a{alpha:g}{'sg' if sg else ''}_r{r}{'_enc' if dec2 == 'enc' else ''}_s{seed}"
+        name = f"photon_c{c1}x{c2}_a{alpha:g}{'sg' if sg else ''}_r{r}{'' if dec2 == 'self' else '_' + dec2}_s{seed}"
     else:
         name = f"{kind}_s{seed}"
     return name + (f"_{tag}" if tag else "")
@@ -147,9 +161,50 @@ def lr_at(step: int, hp: dict) -> float:
     return hp["lr"] * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * p)))
 
 
+def decay_len(decay_start: int, hp: dict) -> int:
+    """WSD の減衰の長さ(評価の間隔の倍数に丸める)。"""
+    e = hp["eval_every"]
+    return max(hp["decay_min"], round(hp["decay_frac"] * decay_start / e) * e)
+
+
+def lr_wsd(step: int, hp: dict, decay_start: int | None) -> float:
+    """WSD: 線形ウォームアップ → 一定 → (減衰開始後)線形に 1 割まで。"""
+    if step < hp["warmup"]:
+        return hp["lr"] * (step + 1) / hp["warmup"]
+    if decay_start is None or step < decay_start:
+        return hp["lr"]
+    p = min(1.0, (step - decay_start) / decay_len(decay_start, hp))
+    return hp["lr"] * (1 - 0.9 * p)
+
+
+def rel_improvement(curve: list, frac: float = 0.1, smooth: int = 2, key: str = "val_loss") -> float | None:
+    """直近 frac(既定 10%)のステップでの、検証損失の相対改善 (過去 − 今) / 過去。
+
+    今 = 最後の smooth 個の評価の平均、過去 = ステップ s·(1−frac) 以前で最後の評価までの smooth 個の平均。
+    評価が足りなければ None。
+    """
+    if len(curve) < smooth + 1:
+        return None
+    s = curve[-1]["step"]
+    past_idx = max((i for i, c in enumerate(curve) if c["step"] <= s * (1 - frac)), default=None)
+    if past_idx is None or past_idx + 1 < smooth or past_idx >= len(curve) - smooth:
+        return None
+    now = statistics.mean(c[key] for c in curve[-smooth:])
+    past = statistics.mean(c[key] for c in curve[past_idx - smooth + 1:past_idx + 1])
+    return (past - now) / past
+
+
 def train_one(kind: str, seed: int, workdir: Path, quick: bool, device: str, c1=4, c2=4, alpha=0.0, sg=False,
-              r=2, dec2="self", steps: int | None = None, tag: str = "") -> dict:
-    hp = dict(QUICK if quick else FULL)
+              r=2, dec2="self", steps: int | None = None, tag: str = "", schedule: str = "cosine",
+              stable_cap: int | None = None, min_stable: int | None = None) -> dict:
+    if schedule == "wsd":
+        hp = dict(QUICK_CONV if quick else CONV)
+        if stable_cap:
+            hp["stable_cap"] = stable_cap
+        if min_stable:                                # 平らかどうかの判定を始めるステップ(stable_cap 以上にすると判定しない)
+            hp["min_stable"] = min_stable
+    else:
+        hp = dict(QUICK if quick else FULL)
     if steps:
         hp["steps"] = steps
     name = run_name(kind, seed, c1, c2, alpha, sg, r, dec2, tag)
@@ -168,18 +223,28 @@ def train_one(kind: str, seed: int, workdir: Path, quick: bool, device: str, c1=
                             fused=device == "cuda")
     ck = rdir / f"{name}.ckpt"
     start, curve, elapsed, tok_hist = 0, [], 0.0, []
+    wsd = hp.get("schedule") == "wsd"
+    conv = {"decay_start": None, "decay_reason": None, "plateau_hits": 0, "rel_history": []}   # WSD の状態
     if ck.exists():                                   # 再開: モデル・最適化器・乱数の状態・学習曲線を戻す
         st = torch.load(ck, weights_only=False, map_location=device)
         model.load_state_dict(st["model"])
         opt.load_state_dict(st["opt"])
         gen.set_state(st["gen"].cpu())                  # 乱数の状態は CPU のバイト列で渡す
         start, curve, elapsed, tok_hist = st["step"], st["curve"], st["elapsed"], st.get("tok_hist", [])
+        conv = st.get("conv", conv)
         print(f"[train] {name}: step {start} から再開", flush=True)
     model.train()
     t0 = time.perf_counter() - elapsed
     acc_tok, acc_rec, acc_n = 0.0, 0.0, 0
-    for step in range(start, hp["steps"] + 1):
-        is_eval = step % hp["eval_every"] == 0 or step == hp["steps"]
+
+    def end_step():
+        if not wsd:
+            return hp["steps"]
+        return None if conv["decay_start"] is None else conv["decay_start"] + decay_len(conv["decay_start"], hp)
+
+    step = start
+    while True:
+        is_eval = step % hp["eval_every"] == 0 or step == end_step()
         if is_eval and (not curve or curve[-1]["step"] != step):
             ev = evaluate(model, val, device)
             if acc_n:
@@ -188,13 +253,25 @@ def train_one(kind: str, seed: int, workdir: Path, quick: bool, device: str, c1=
             curve.append({"step": step, "seconds": time.perf_counter() - t0, **ev})
             print(f"[train] {name} step {step} val={ev['val_loss']:.4f} ({ev['val_bpb']:.3f} bpb) "
                   f"rec={ev['val_rec']:.4f} {curve[-1]['seconds']:.0f}s", flush=True)
-        if step == hp["steps"]:
+            if wsd and conv["decay_start"] is None:   # 一定の学習率のあいだだけ、平らになったかを判定する
+                rel = rel_improvement(curve, hp["plateau_frac"], hp["plateau_smooth"])
+                if step >= hp["min_stable"] and rel is not None:
+                    conv["rel_history"].append({"step": step, "rel": rel})
+                    conv["plateau_hits"] = conv["plateau_hits"] + 1 if rel < hp["plateau_tol"] else 0
+                    if conv["plateau_hits"] >= hp["plateau_patience"]:
+                        conv["decay_start"], conv["decay_reason"] = step, "plateau"
+                if conv["decay_start"] is None and step >= hp["stable_cap"]:
+                    conv["decay_start"], conv["decay_reason"] = step, "cap"
+                if conv["decay_start"] is not None:
+                    print(f"[train] {name} step {step}: 減衰に入る(理由 {conv['decay_reason']}、"
+                          f"直近 10% の改善 {rel}、終了 {end_step()})", flush=True)
+        if step == end_step():
             break
         if step > start and step % hp["ckpt_every"] == 0:
             torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "gen": gen.get_state(), "step": step,
-                        "curve": curve, "elapsed": time.perf_counter() - t0, "tok_hist": tok_hist}, ck)
+                        "curve": curve, "elapsed": time.perf_counter() - t0, "tok_hist": tok_hist, "conv": conv}, ck)
         for g in opt.param_groups:
-            g["lr"] = lr_at(step, hp)
+            g["lr"] = lr_wsd(step, hp, conv["decay_start"]) if wsd else lr_at(step, hp)
         x = sample_batch(train, hp["batch"], hp["seq_len"], gen)
         with autocast(device):
             loss, parts = model.loss(x)
@@ -208,10 +285,16 @@ def train_one(kind: str, seed: int, workdir: Path, quick: bool, device: str, c1=
             acc_tok += float(parts["token"])
             acc_rec += float(parts.get("rec", 0.0))
             acc_n += 1
+        step += 1
     seconds = time.perf_counter() - t0
+    total_steps = end_step()
+    if wsd:   # 収束の判定の記録: 減衰の開始(理由)と、最後の直近 10% の改善(減衰のぶんの低下を含む)
+        conv["total_steps"] = total_steps
+        conv["final_rel_improvement_last10"] = rel_improvement(curve, hp["plateau_frac"], hp["plateau_smooth"])
     res = {"name": name, "kind": kind, "seed": seed, "c1": c1, "c2": c2, "alpha": alpha, "rec_stop_grad": sg,
            "r": r, "dec2_input": dec2, "tag": tag, "params": count_parameters(model), "train_seconds": seconds,
-           "tokens_seen": hp["steps"] * hp["batch"] * hp["seq_len"], "curve": curve, "final": curve[-1],
+           "tokens_seen": total_steps * hp["batch"] * hp["seq_len"], "curve": curve, "final": curve[-1],
+           "convergence": conv if wsd else None,
            "hparams": hp, "model": cfg.__dict__, "device": torch.cuda.get_device_name() if device == "cuda" else "cpu",
            "torch": torch.__version__,
            "peak_mem_gib": torch.cuda.max_memory_allocated() / 2 ** 30 if device == "cuda" else None}
@@ -425,14 +508,32 @@ def analyze(workdir: Path, quick: bool, device: str) -> dict:
 
 # (モデルの鍵, 生成手順)。photon_enc は層 2 デコーダの入力 = エンコーダ側 X^(1) の版
 GEN_VARIANTS = [("vanilla", None), ("block", None), ("photon", "hier"), ("photon", "rec"),
-                ("photon_enc", "hier"), ("photon_enc", "rec"), ("photon_enc", "rec_win")]
+                ("photon_enc", "hier"), ("photon_enc", "rec"), ("photon_enc", "rec_win"),
+                ("photon_fix", "hier"), ("photon_fix", "rec")]
 MODEL_KEYS = {"vanilla": ("vanilla", "self"), "block": ("block", "self"), "photon": ("photon", "self"),
               "photon_enc": ("photon", "enc")}
+# 3 回目の実験で加えた、"enc" の RecGen の修正版(1 節の比較で選んだもの)。(kind, dec2_input, alpha, rec_stop_grad)
+FIX_SPEC = ("photon", "enc_local", 0.0, False)
+
+
+def key_spec(key: str) -> tuple:
+    """モデルの鍵 → (kind, dec2_input, alpha, rec_stop_grad)。"""
+    if key == "photon_fix":
+        return FIX_SPEC
+    kind, dec2 = MODEL_KEYS[key]
+    return kind, dec2, 0.0, False
+
+
+ALL_KEYS = [*MODEL_KEYS, "photon_fix"]
 
 
 def main_names(seed: int, tag: str) -> dict:
-    """4 つの主要モデルの実行名。"""
-    return {k: run_name(kind, seed, dec2=dec2, tag=tag) for k, (kind, dec2) in MODEL_KEYS.items()}
+    """主要モデル(4 つ + 修正版)の実行名。実際に学習したかどうかは呼び出し側で確かめる。"""
+    out = {}
+    for k in ALL_KEYS:
+        kind, dec2, alpha, sg = key_spec(k)
+        out[k] = run_name(kind, seed, alpha=alpha, sg=sg, dec2=dec2, tag=tag)
+    return out
 
 
 def gen_label(key, mode):
@@ -447,18 +548,19 @@ def genbench(workdir: Path, quick: bool, device: str, tag: str, proc: int, seed:
     """
     runs = load_runs(workdir)
     names = main_names(seed, tag)
-    models = {k: load_model(workdir, runs[v], device) for k, v in names.items()}
+    models = {k: load_model(workdir, runs[v], device) for k, v in names.items() if v in runs}
+    variants = [(k, md) for k, md in GEN_VARIANTS if k in models]
     if quick:
         grid, n_new, repeats = [(1, 64), (2, 64)], 16, 2
     else:
         grid = [(1, 512), (1, 2048), (1, 8192), (16, 512), (16, 2048), (16, 8192), (64, 512), (64, 2048), (64, 8192)]
         n_new, repeats = 128, 3
-    order = GEN_VARIANTS[proc % len(GEN_VARIANTS):] + GEN_VARIANTS[:proc % len(GEN_VARIANTS)]
+    order = variants[proc % len(variants):] + variants[:proc % len(variants)]
     rows = []
     for B, P in grid:
         for key, mode in order:
             m = models[key]
-            kind = MODEL_KEYS[key][0]
+            kind = key_spec(key)[0]
             th = kv_elements_formula(kind, m.cfg, P + n_new, B, mode or "rec")
             row = {"variant": gen_label(key, mode), "batch": B, "prompt_len": P, "n_new": n_new, "proc": proc,
                    "theory_global_kv": th["global_kv"], "theory_local_kv_peak": th["local_kv_peak"]}
@@ -483,8 +585,8 @@ def genbench(workdir: Path, quick: bool, device: str, tag: str, proc: int, seed:
            "device": torch.cuda.get_device_name() if device == "cuda" else "cpu", "dtype": "bfloat16",
            "repeats": repeats, "warmup": 2, "rows": rows,
            "kv_T": [2 ** k for k in range(8, 15)],
-           "kv_curve": {gen_label(k, md): [kv_elements_formula(MODEL_KEYS[k][0], models[k].cfg, T, 1, md or "rec")["total"]
-                                           for T in [2 ** k2 for k2 in range(8, 15)]] for k, md in GEN_VARIANTS}}
+           "kv_curve": {gen_label(k, md): [kv_elements_formula(key_spec(k)[0], models[k].cfg, T, 1, md or "rec")["total"]
+                                           for T in [2 ** k2 for k2 in range(8, 15)]] for k, md in variants}}
     (workdir / f"genbench_{tag}_p{proc}.json").write_text(json.dumps(res, indent=1))
     return res
 
@@ -504,14 +606,14 @@ def genquality(workdir: Path, quick: bool, device: str, tag: str, seeds: list[in
     prompt, rest = x[:, :pl], x[:, pl:]
     out = {}
     for seed in seeds:
-        for key in ("photon", "photon_enc"):
+        for key in ("photon", "photon_enc", "photon_fix"):
             name = main_names(seed, tag)[key]
             if name not in runs:
                 continue
             m = load_model(workdir, runs[name], device, torch.float32)
             full = m(x)[:, pl:]
             r = {"seed": seed, "key": key, "nll_teacher": float(F.cross_entropy(full.flatten(0, 1), rest.flatten()))}
-            modes = ["hier", "rec"] + (["rec_win"] if key == "photon_enc" else [])
+            modes = _modes_for(m.cfg.dec2_input)
             greedy = {}
             for mode in modes:
                 _, logits, _ = m.decode(prompt, fl, forced=rest, mode=mode)
@@ -533,24 +635,121 @@ def genquality(workdir: Path, quick: bool, device: str, tag: str, seeds: list[in
         m = load_model(workdir, runs[name], device, torch.float32)
         for mode in ("hier", "rec", "rec_win"):
             samples[f"photon_enc_{mode}"] = dec(m.generate(val[:1, :128], 32 if quick else 192, mode=mode)[0, 128:])
+    name = main_names(seeds[0], tag)["photon_fix"]
+    if name in runs:
+        m = load_model(workdir, runs[name], device, torch.float32)
+        for mode in ("hier", "rec"):
+            samples[f"photon_fix_{mode}"] = dec(m.generate(val[:1, :128], 32 if quick else 192, mode=mode)[0, 128:])
     res = {"runs": out, "samples": samples, "n_windows": n_win, "prompt_len": pl, "forced_len": fl, "greedy_len": gl,
            "greedy_windows": 16}
     (workdir / f"genquality_{tag}.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
     return res
 
 
-def seed_summary(runs: dict, tag: str) -> dict:
+def _modes_for(dec2: str) -> list[str]:
+    return ["hier", "rec"] + (["rec_win"] if dec2 == "enc" else [])
+
+
+@torch.no_grad()
+def fixquality(workdir: Path, quick: bool, device: str, names: list[str]) -> dict:
+    """"enc" の RecGen の修正案ごとの、生成手順別 NLL・一致率・再構成の診断(fp32)。genquality と同じ窓・長さ。"""
+    runs = load_runs(workdir)
+    seq = 64 if quick else 1024
+    val = windows(load_split(workdir, "valid", quick), seq).to(device)
+    n_win, pl, fl, gl = (4, 16, 32, 16) if quick else (32, 128, 384, 128)
+    x = val[:n_win, :pl + fl]
+    prompt, rest = x[:, :pl], x[:, pl:]
+
+    def dec(t):
+        return bytes(t.tolist()).decode("utf-8", errors="replace")
+
+    out, samples = {}, {"prompt": dec(val[0, :128])}
+    for name in names:
+        run = runs[name]
+        m = load_model(workdir, run, device, torch.float32)
+        full = m(x)[:, pl:]
+        r = {"dec2_input": run["dec2_input"], "alpha": run["alpha"], "rec_stop_grad": run["rec_stop_grad"],
+             "nll_teacher": float(F.cross_entropy(full.flatten(0, 1), rest.flatten())),
+             "test_bpb": run["full_test"]["val_bpb"], "valid_bpb": run["full_valid"]["val_bpb"]}
+        xs = val[:16]
+        _, X1, Xhat1 = m.forward_with_states(xs)
+        Xn = F.normalize(X1.reshape(-1, X1.size(-1)), dim=-1)
+        r["x1_mean_cos"] = float((Xn @ Xn.T).mean())
+        r["rec_1mcos"] = float((1 - F.cosine_similarity(Xhat1, X1, dim=-1)).mean())
+        r["base_nll"], r["global_swap_delta_nll"] = _swap_delta(m, xs, "encoder2")
+        modes = _modes_for(run["dec2_input"])
+        greedy = {}
+        for mode in modes:
+            _, logits, _ = m.decode(prompt, fl, forced=rest, mode=mode)
+            r[f"nll_{mode}"] = float(F.cross_entropy(logits.flatten(0, 1), rest.flatten()))
+            if mode == "hier":
+                r["hier_vs_teacher_max_abs_logit_diff"] = float((logits - full).abs().max())
+            greedy[mode], _, _ = m.decode(val[:16, :pl], gl, mode=mode)
+        for mode in modes[1:]:
+            r[f"greedy_agree_{mode}_vs_hier"] = float((greedy[mode] == greedy["hier"]).float().mean())
+        for mode in modes:
+            samples[f"{name}:{mode}"] = dec(m.generate(val[:1, :128], 32 if quick else 192, mode=mode)[0, 128:])
+        out[name] = r
+        print(f"[fixquality] {name} {r}", flush=True)
+    res = {"runs": out, "samples": samples, "n_windows": n_win, "prompt_len": pl, "forced_len": fl, "greedy_len": gl,
+           "greedy_windows": 16}
+    (workdir / "fixquality.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
+    return res
+
+
+def count_train_flops(run_model: dict, kind: str, device: str, batch: int, seq_len: int) -> int:
+    """学習 1 ステップ(forward + backward)の浮動小数点演算数を torch.utils.flop_counter で数える。
+
+    行列積・注意(SDPA)など、flop_counter が式を持つ演算だけを数える(要素ごとの演算・正規化は入らない)。
+    因果マスクの注意も全体の行列ぶんで数える(flop_counter の決まり)。
+    """
+    from torch.utils.flop_counter import FlopCounterMode
+    model = build_model(kind, ModelConfig(**run_model)).to(device).train()
+    x = torch.randint(0, VOCAB, (batch, seq_len), generator=torch.Generator().manual_seed(0)).to(device)
+    with FlopCounterMode(display=False) as fc:
+        with autocast(device):
+            loss, _ = model.loss(x)
+        loss.backward()
+    return int(fc.get_total_flops())
+
+
+def flops(workdir: Path, quick: bool, device: str, tag: str) -> dict:
+    """tag の付いた各実行の、学習 1 ステップの FLOPs(同じ設定は 1 回だけ数える)。"""
+    runs = {k: v for k, v in load_runs(workdir).items() if v.get("tag") == tag}
+    path = workdir / "flops.json"
+    res = json.loads(path.read_text()) if path.exists() else {}
+    for name, run in runs.items():
+        key = flops_key(run)
+        if key in res:
+            continue
+        hp = run["hparams"]
+        res[key] = {"flops_per_step": count_train_flops(run["model"], run["kind"], device, hp["batch"], hp["seq_len"]),
+                    "batch": hp["batch"], "seq_len": hp["seq_len"]}
+        print(f"[flops] {key} {res[key]['flops_per_step']:.3e} / step", flush=True)
+    path.write_text(json.dumps(res, indent=1))
+    return res
+
+
+def flops_key(run: dict) -> str:
+    return run_name(run["kind"], 0, run["c1"], run["c2"], run["alpha"], run["rec_stop_grad"], run["r"],
+                    run["dec2_input"])
+
+
+def seed_summary(runs: dict, tag: str, keys=tuple(MODEL_KEYS)) -> dict:
     """主要 4 モデルの、シードをまたいだテスト/検証 bits/バイト(平均・標準偏差・範囲)。"""
     out = {}
-    for key, (kind, dec2) in MODEL_KEYS.items():
+    for key in keys:
+        kind, dec2, alpha, sg = key_spec(key)
         rs = [r for r in runs.values() if r.get("tag") == tag and r["kind"] == kind
               and (kind != "photon" or (r.get("dec2_input") == dec2 and r["c1"] == 4 and r["c2"] == 4
-                                        and not r["alpha"]))]
+                                        and r["alpha"] == alpha and bool(r["rec_stop_grad"]) == sg))]
         if not rs:
             continue
         rs.sort(key=lambda r: r["seed"])
         d = {"seeds": [r["seed"] for r in rs], "n": len(rs), "steps": rs[0]["hparams"]["steps"],
-             "params": rs[0]["params"], "train_minutes": [r["train_seconds"] / 60 for r in rs]}
+             "params": rs[0]["params"], "train_minutes": [r["train_seconds"] / 60 for r in rs],
+             "names": [r["name"] for r in rs], "convergence": [r.get("convergence") for r in rs],
+             "tokens_seen": [r["tokens_seen"] for r in rs]}
         for split in ("test", "valid"):
             v = [r[f"full_{split}"]["val_bpb"] for r in rs]
             d[split] = {"values": v, "mean": statistics.mean(v), "std": statistics.stdev(v) if len(v) > 1 else None,
@@ -622,6 +821,8 @@ def aggregate(workdir: Path) -> dict:
     any_run = next(iter(runs.values()))
     return {"note": "簡易版: 約 1,000 万パラメータ。1 回目(runs のうち tag なし)は 1 シード・各 3,000 ステップ。"
                     "2 回目(tag='4k'、second)は主要 4 モデル × 3 シード × 4,000 ステップ。"
+                    "3 回目(fix と third)は RecGen の修正案(4,000 ステップ・1 シード)と、早期停止の基準つきで"
+                    "最大 13,250 ステップまでの学習(tag='conv'、1 シード)。"
                     "論文(6億〜12億パラメータ・Pile・H200)の数値の再現ではない。",
             "corpus": info, "hparams": any_run["hparams"], "model_base": FULL_MODEL, "device": any_run["device"],
             "torch": any_run["torch"], "runs": slim, "main": MAIN, "bench": b, "analyze": an,
@@ -630,10 +831,86 @@ def aggregate(workdir: Path) -> dict:
             "speed_recheck": (json.loads((workdir / "recheck.json").read_text(encoding="utf-8"))
                               if (workdir / "recheck.json").exists() else None),
             # 2 回目の実験(tag="4k"): 4 モデル × 複数シード × 4,000 ステップ、"enc" の生成・速度・KV
-            "second": second_experiment(workdir, runs, SECOND_TAG)}
+            "second": second_experiment(workdir, runs, SECOND_TAG),
+            # 3 回目の実験: "enc" の RecGen の修正案の比較(4,000 ステップ・シード 0)と、収束までの学習(tag="conv")
+            "fix": fix_experiment(workdir),
+            "third": third_experiment(workdir, runs, CONV_TAG)}
 
 
 SECOND_TAG = "4k"
+CONV_TAG = "conv"
+# RecGen の修正案の比較(4,000 ステップ・シード 0、2 回目と同じ条件)。実行名 → (日本語のラベル, 英語のラベル)
+FIX_RUNS = {
+    "photon_c4x4_a0_r2_enc_s0_4k": ("修正なし(G(2) 入力 = X(1))", "no fix (G(2) input = X(1))"),
+    "photon_c4x4_a0.3sg_r2_enc_s0_4k": ("(a0) α=0.3・目標の勾配止め", "(a0) α=0.3, stop-grad target"),
+    "photon_c4x4_a0.3sg_r2_enc_hat_sg_s0_4k": ("(a1) 入力 X̂(1)・入力の勾配止め", "(a1) input X̂(1), stop-grad input"),
+    "photon_c4x4_a0.3sg_r2_enc_hat_s0_4k": ("(a2) 入力 X̂(1)・勾配あり", "(a2) input X̂(1), with grad"),
+    "photon_c4x4_a0_r2_enc_local_s0_4k": ("(b) 層 1 エンコーダを局所に", "(b) local level-1 encoder"),
+}
+
+
+def fix_experiment(workdir: Path) -> dict | None:
+    fq = workdir / "fixquality.json"
+    if not fq.exists():
+        return None
+    return {"labels": FIX_RUNS, **json.loads(fq.read_text(encoding="utf-8"))}
+
+
+def _interp(curve: list, step: float, key: str = "val_bpb") -> float:
+    xs, ys = [c["step"] for c in curve], [c[key] for c in curve]
+    return float(np.interp(step, xs, ys))
+
+
+def third_experiment(workdir: Path, runs: dict, tag: str) -> dict | None:
+    """収束までの学習(WSD)の集計: 収束の判定、学習トークン数・FLOPs をそろえた比較。"""
+    seeds = seed_summary(runs, tag, ALL_KEYS)
+    if not seeds:
+        return None
+    fpath = workdir / "flops.json"
+    fl = json.loads(fpath.read_text()) if fpath.exists() else {}
+    per, control = {}, {}
+    # 対照: 平らかどうかの判定をせず stable_cap まで学習した実行(tag = CONV_TAG + "cap")。早く止めすぎていないかを見る
+    ctrl = [(k, n) for k in ALL_KEYS for n in [main_names(0, tag + "cap")[k]] if n in runs]
+    for key, info in [*seeds.items(), *[(k, {"names": [n]}) for k, n in ctrl]]:
+        for name in info["names"]:
+            r = runs[name]
+            target = control if r.get("tag") != tag else per
+            cv = r["convergence"] or {}
+            f = fl.get(flops_key(r), {}).get("flops_per_step")
+            target[name] = {"key": key, "decay_start": cv.get("decay_start"), "decay_reason": cv.get("decay_reason"),
+                         "total_steps": cv.get("total_steps"), "tokens_seen": r["tokens_seen"],
+                         "flops_per_step": f, "total_flops": f * cv["total_steps"] if f and cv.get("total_steps") else None,
+                         "rel_at_decay": (cv["rel_history"][-1]["rel"] if cv.get("rel_history") else None),
+                         "final_rel_improvement_last10": cv.get("final_rel_improvement_last10"),
+                         "train_minutes": r["train_seconds"] / 60, "test_bpb": r["full_test"]["val_bpb"],
+                         "valid_bpb": r["full_valid"]["val_bpb"]}
+    hp = next(r for r in runs.values() if r.get("tag") == tag)["hparams"]
+    matched = {}
+    stable = [p["decay_start"] for p in per.values() if p["decay_start"]]
+    if len(stable) == len(per):
+        S = min(stable) // hp["eval_every"] * hp["eval_every"]   # どのモデルもまだ一定の学習率にいる(同じトークン数)
+        matched["tokens"] = {"step": S, "tokens": S * hp["batch"] * hp["seq_len"],
+                             "val_bpb": {n: _interp(runs[n]["curve"], S) for n in per}}
+        if all(p["flops_per_step"] for p in per.values()):
+            Fb = min(p["flops_per_step"] * p["decay_start"] for p in per.values())   # どのモデルも一定の学習率の範囲
+            matched["flops"] = {"flops": Fb, "step": {n: Fb / p["flops_per_step"] for n, p in per.items()},
+                                "val_bpb": {n: _interp(runs[n]["curve"], Fb / p["flops_per_step"]) for n, p in per.items()}}
+        # 早く減衰に入った(平らと判定された)モデルを除いた、もう 1 点(同じく一定の学習率の範囲)
+        late = {n: p for n, p in per.items() if p["decay_reason"] == "cap"}
+        if len(late) >= 2 and len(late) < len(per):
+            S2 = min(p["decay_start"] for p in late.values())
+            matched["tokens_capped"] = {"step": S2, "tokens": S2 * hp["batch"] * hp["seq_len"],
+                                        "val_bpb": {n: _interp(runs[n]["curve"], S2) for n in late}}
+            if all(p["flops_per_step"] for p in late.values()):
+                F2 = min(p["flops_per_step"] * p["decay_start"] for p in late.values())
+                matched["flops_capped"] = {
+                    "flops": F2, "step": {n: F2 / p["flops_per_step"] for n, p in late.items()},
+                    "val_bpb": {n: _interp(runs[n]["curve"], F2 / p["flops_per_step"]) for n, p in late.items()}}
+    gq = workdir / f"genquality_{tag}.json"
+    return {"tag": tag, "seeds": seeds, "runs": per, "control": control, "matched": matched, "hparams": hp,
+            "genbench": genbench_summary(workdir, tag),
+        "genquality": json.loads(gq.read_text(encoding="utf-8")) if gq.exists() else None,
+        "train_minutes_total": sum(r["train_seconds"] for r in runs.values() if r.get("tag") == tag) / 60}
 
 
 def second_experiment(workdir: Path, runs: dict, tag: str) -> dict | None:
@@ -788,18 +1065,19 @@ def plot_all(R: dict, out_img: Path) -> list[Path]:
 
 
 # 2 回目の実験の図。色はモデル(族)、線の種類は生成手順
-SEC_COLORS = {"vanilla": "#257de0", "block": "#f47230", "photon": "#00b894", "photon_enc": "#c2307f"}
+SEC_COLORS = {"vanilla": "#257de0", "block": "#f47230", "photon": "#00b894", "photon_enc": "#c2307f",
+              "photon_fix": "#6a4ce2"}
 SEC_STYLE = {None: "-", "hier": "--", "rec": "-", "rec_win": ":"}
 SEC_LABELS = {
     "ja": {"vanilla": "通常の Transformer", "block": "Block Transformer(簡略版)", "photon": "PHOTON 既定",
-           "photon_enc": "PHOTON G(2) 入力 = X(1)"},
+           "photon_enc": "PHOTON G(2) 入力 = X(1)", "photon_fix": "PHOTON 局所 X(1)(修正版)"},
     "en": {"vanilla": "Vanilla Transformer", "block": "Block Transformer (simplified)", "photon": "PHOTON default",
-           "photon_enc": "PHOTON G(2) input = X(1)"},
+           "photon_enc": "PHOTON G(2) input = X(1)", "photon_fix": "PHOTON local X(1) (fix)"},
 }
 
 
 def _sec_label(lang, variant):
-    for key in ("photon_enc", "photon", "vanilla", "block"):
+    for key in ("photon_enc", "photon_fix", "photon", "vanilla", "block"):
         if variant == key or variant.startswith(key + "_"):
             mode = variant[len(key) + 1:] or None
             name = {"hier": "HierGen", "rec": "RecGen", "rec_win": "rec_win"}.get(mode, "")
@@ -833,8 +1111,7 @@ def plot_second(R: dict, out_img: Path) -> list[Path]:
         # 1. 複数シード
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.3))
         for i, (key, info) in enumerate(sec["seeds"].items()):
-            kind, dec2 = MODEL_KEYS[key]
-            curves = [runs[run_name(kind, s, dec2=dec2, tag=sec["tag"])]["curve"] for s in info["seeds"]]
+            curves = [runs[n]["curve"] for n in info["names"]]
             steps = [c["step"] for c in curves[0]]
             ys = np.array([[c["val_bpb"] for c in cv] for cv in curves])
             col = SEC_COLORS[key]
@@ -889,13 +1166,89 @@ def plot_second(R: dict, out_img: Path) -> list[Path]:
     return written
 
 
+def plot_third(R: dict, out_img: Path) -> list[Path]:
+    """3 回目の実験の図: RecGen の修正案の比較と、収束までの学習曲線(ステップ・FLOPs)。"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    written = []
+    T = {"ja": {"fx_t": "RecGen の修正案(4,000 ステップ・シード 0、NLL は nats / バイト)", "nll": "NLL(nats / バイト)",
+                "teacher": "教師強制", "hier": "HierGen(enc_local は局所の層 1 エンコーダ)", "rec": "RecGen",
+                "cv_t": "収束までの学習(検証損失、点 = 減衰の開始)", "cf_t": "学習 FLOPs と検証損失",
+                "step": "学習ステップ(1 ステップ = 16,384 バイト)", "flops": "学習 FLOPs(累積、flop_counter で数えた値)",
+                "bpb": "検証損失(bits / バイト)"},
+         "en": {"fx_t": "Fixes for RecGen (4,000 steps, seed 0; NLL in nats / byte)", "nll": "NLL (nats / byte)",
+                "teacher": "teacher forcing", "hier": "HierGen (enc_local: local level-1 encoder)", "rec": "RecGen",
+                "cv_t": "Training to convergence (validation loss; dot = start of decay)",
+                "cf_t": "Training FLOPs vs. validation loss",
+                "step": "training step (1 step = 16,384 bytes)", "flops": "training FLOPs (cumulative, flop_counter)",
+                "bpb": "validation loss (bits / byte)"}}
+    fx, th = R.get("fix"), R.get("third")
+    for lang in ("ja", "en"):
+        t = T[lang]
+        d = out_img if lang == "ja" else out_img / "en"
+        d.mkdir(parents=True, exist_ok=True)
+        if fx and fx["runs"]:
+            names = [n for n in fx["labels"] if n in fx["runs"]]
+            x = np.arange(len(names))
+            w = 0.27
+            fig, ax = plt.subplots(figsize=(11, 4.4))
+            for i, (k, col) in enumerate((("teacher", "#9aa0a6"), ("hier", "#00b894"), ("rec", "#6a4ce2"))):
+                ys = [fx["runs"][n][f"nll_{k}"] for n in names]
+                ax.bar(x + (i - 1) * w, ys, width=w - 0.02, color=col, label=t[k])
+                for xi, y in zip(x + (i - 1) * w, ys):
+                    ax.text(xi, y + 0.03, f"{y:.2f}", ha="center", va="bottom", fontsize=8)
+            ax.set_xticks(x, [fx["labels"][n][0 if lang == "ja" else 1].replace("・", "\n").replace(", ", "\n")
+                              for n in names], fontsize=8)
+            ax.set_ylabel(t["nll"]); ax.set_title(t["fx_t"]); ax.grid(axis="x", visible=False)
+            h, lab = ax.get_legend_handles_labels()
+            fig.legend(h, lab, loc="lower center", ncol=3, frameon=False, fontsize=9)
+            fig.tight_layout(rect=(0, 0.07, 1, 1))
+            p = d / "photon_gpu_recgen_fix.png"; fig.savefig(p, dpi=130); plt.close(fig); written.append(p)
+        if th:
+            fig, axes = plt.subplots(1, 2, figsize=(12, 4.4))
+            for key, info in th["seeds"].items():
+                col = SEC_COLORS[key]
+                for n in info["names"]:
+                    c = R["runs"][n]["curve"]
+                    pr = th["runs"][n]
+                    lab = SEC_LABELS[lang][key]
+                    axes[0].plot([x["step"] for x in c], [x["val_bpb"] for x in c], color=col, label=lab)
+                    if pr["flops_per_step"]:
+                        axes[1].plot([x["step"] * pr["flops_per_step"] for x in c], [x["val_bpb"] for x in c],
+                                     color=col, label=lab)
+                    if pr["decay_start"] is not None:
+                        y = _interp(c, pr["decay_start"])
+                        axes[0].scatter([pr["decay_start"]], [y], color=col, s=50, zorder=3, edgecolor="white")
+                        if pr["flops_per_step"]:
+                            axes[1].scatter([pr["decay_start"] * pr["flops_per_step"]], [y], color=col, s=50, zorder=3,
+                                            edgecolor="white")
+            for n, pr in th.get("control", {}).items():
+                c = R["runs"][n]["curve"]
+                lab = SEC_LABELS[lang][pr["key"]] + (" (判定なし)" if lang == "ja" else " (no plateau rule)")
+                axes[0].plot([x["step"] for x in c], [x["val_bpb"] for x in c], color=SEC_COLORS[pr["key"]],
+                             linestyle="--", alpha=0.7, label=lab)
+                if pr["flops_per_step"]:
+                    axes[1].plot([x["step"] * pr["flops_per_step"] for x in c], [x["val_bpb"] for x in c],
+                                 color=SEC_COLORS[pr["key"]], linestyle="--", alpha=0.7, label=lab)
+            lo = min(p["valid_bpb"] for p in th["runs"].values())
+            hi = max(p["valid_bpb"] for p in th["runs"].values())
+            for ax, title, xl in ((axes[0], t["cv_t"], t["step"]), (axes[1], t["cf_t"], t["flops"])):
+                ax.set_ylim(lo - 0.1, max(lo + 2.0, hi + 0.35)); ax.set_title(title, fontsize=10); ax.set_xlabel(xl)
+                ax.set_ylabel(t["bpb"])
+            axes[0].legend(frameon=False, fontsize=8)
+            fig.tight_layout()
+            p = d / "photon_gpu_converge.png"; fig.savefig(p, dpi=130); plt.close(fig); written.append(p)
+    return written
+
+
 def report(workdir: Path, out: Path | None, quick: bool) -> dict:
     R = aggregate(workdir)
     json_dir = (out / "data") if out else ROOT / "docs" / "data"
     img_dir = (out / "img") if out else ROOT / "docs" / "img"
     json_dir.mkdir(parents=True, exist_ok=True)
     (json_dir / "photon_gpu_results.json").write_text(json.dumps(R, indent=1, ensure_ascii=False), encoding="utf-8")
-    for p in plot_all(R, img_dir) + plot_second(R, img_dir):
+    for p in plot_all(R, img_dir) + plot_second(R, img_dir) + plot_third(R, img_dir):
         print("[report] wrote", p)
     return R
 
@@ -903,7 +1256,7 @@ def report(workdir: Path, out: Path | None, quick: bool) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["prepare", "probe", "train", "bench", "analyze", "report", "genbench",
-                                    "genquality"])
+                                    "genquality", "fixquality", "flops"])
     ap.add_argument("--workdir", type=Path, default=WORKDIR)
     ap.add_argument("--data_dir", type=Path)
     ap.add_argument("--out", type=Path, default=None, help="JSON と図の出力先(省略時は docs/)")
@@ -916,11 +1269,16 @@ def main(argv=None):
     ap.add_argument("--alpha", type=float, default=0.0)
     ap.add_argument("--rec_stop_grad", action="store_true")
     ap.add_argument("--r", type=int, default=2)
-    ap.add_argument("--dec2_input", choices=["self", "enc"], default="self")
+    ap.add_argument("--dec2_input", choices=list(DEC2_INPUTS), default="self")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--tag", default="")
     ap.add_argument("--proc", type=int, default=0, help="genbench: 何回目のプロセスか(測る順番をずらす)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
+    ap.add_argument("--schedule", choices=["cosine", "wsd"], default="cosine",
+                    help="wsd: 収束まで(一定の学習率で平らになるか stable_cap に達したら減衰。3 回目の実験)")
+    ap.add_argument("--stable_cap", type=int, default=None, help="wsd: 一定の学習率の最大ステップ数")
+    ap.add_argument("--min_stable", type=int, default=None, help="wsd: 平らかどうかの判定を始めるステップ")
+    ap.add_argument("--names", nargs="+", default=None, help="fixquality: 測る実行名")
     a = ap.parse_args(argv)
     if a.cmd == "prepare":
         return prepare(a.data_dir, a.workdir)
@@ -928,7 +1286,7 @@ def main(argv=None):
         return probe(a.device)
     if a.cmd == "train":
         return train_one(a.kind, a.seed, a.workdir, a.quick, a.device, a.c1, a.c2, a.alpha, a.rec_stop_grad, a.r,
-                         a.dec2_input, a.steps, a.tag)
+                         a.dec2_input, a.steps, a.tag, a.schedule, a.stable_cap, a.min_stable)
     if a.cmd == "bench":
         return bench(a.workdir, a.quick, a.device)
     if a.cmd == "analyze":
@@ -937,6 +1295,10 @@ def main(argv=None):
         return genbench(a.workdir, a.quick, a.device, a.tag, a.proc, a.seed)
     if a.cmd == "genquality":
         return genquality(a.workdir, a.quick, a.device, a.tag, a.seeds)
+    if a.cmd == "fixquality":
+        return fixquality(a.workdir, a.quick, a.device, a.names)
+    if a.cmd == "flops":
+        return flops(a.workdir, a.quick, a.device, a.tag)
     return report(a.workdir, a.out, a.quick)
 
 
