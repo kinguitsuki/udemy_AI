@@ -426,6 +426,22 @@ Decode speed (tokens / s; mean and range of the per-process means over 3 separat
 | Reconstruction loss converges to a small positive value (Table 3: 0.074) | collapses to 0 when the target gradient is not stopped | collapsed to 0 again (α = 0.3) | **Does not match** |
 | Smaller chunks give better quality (Table 6) | (8,4) best | (8,4) best ((8,4) does not use the global context) | Does not match |
 
+### 4.1 The paper's scale and the trend with model size (the paper's numbers; not measured here)
+
+The paper ([arXiv 2512.20687 v2](https://arxiv.org/html/2512.20687v2)) compares 600M / 900M / 1.2B (Pile, context 2,048, two levels, C1 = C2 = 4). WikiText PPL from its Table 1 (lower is better; read from the main text):
+
+| Size | Vanilla | Block | PHOTON | PHOTON ÷ vanilla | Gap (nats/token) |
+|---|---|---|---|---|---|
+| 600M | 22.38 | 27.25 | 29.91 | 1.34 | 0.29 |
+| 900M | 20.41 | 26.37 | 26.23 | 1.29 | 0.25 |
+| 1.2B | 19.68 | 22.84 | 23.79 | 1.21 | 0.19 |
+
+- The gap to the vanilla Transformer shrinks as the model grows (the gap column is my calculation from the table). The direction is consistent with the idea that PHOTON pays off at larger scale.
+- However, there are only 3 points and I did not check the number of seeds. The comparison with Block is not monotone (PHOTON is slightly better at 900M, Block is better at 1.2B). Zero-shot accuracy gaps and throughput ratios are not monotone in size either.
+- The paper appears to state that its largest model is 1.2B and that the efficiency–quality trade-off at larger scales is not yet characterized (Limitations; **via a summary, not checked against the main text**). I found no sentence that explicitly says the advantage grows with size.
+- This reproduction (about 10M parameters) is two orders of magnitude smaller than the paper's range. The curve in between was **not measured**. Nothing here shows an advantage at large scale.
+- Level of confirmation: Table 1 and the setup were read from the main text; Limitations and the appendix come from a summary. The size-dependent trend of the Block Transformer paper could not be retrieved and is unchecked.
+
 ## 5. What we learned and what we do not know
 
 What we learned (within the simplified runs; the 4 main models of the second run have 3 seeds, everything else one seed):
@@ -442,7 +458,7 @@ What we do not know / not verified:
 - How to make the paper-style RecGen (substituting X̂^(1)) compatible with quality; (a0)–(a2) in the third run did not fix it. How RecGen is trained in the paper's implementation (not checked against the paper's Figures 1 and 2).
 - Varying R and the shift position.
 - Training until the curves are really flat. In the third run, the 4 models that hit the cap did not meet the rule (below 0.5% over the last 10%) even at 13,250 steps (40% of the training data). The matched-FLOPs comparison uses values from the middle of the constant-LR phase (not the final post-decay values), with one seed.
-- The paper's scale (0.6B–1.2B), a subword tokenizer, the Pile. Downstream evaluation (HellaSwag etc.).
+- The paper's scale (0.6B–1.2B), a subword tokenizer, the Pile. Downstream evaluation (HellaSwag etc.). In the paper's numbers the PPL gap to the vanilla model shrinks as size grows (Section 4.1), so PHOTON being worse at small scale does not indicate the result at large scale. Our own size-scaling curve has not been run.
 - The cause of the speed variability (we suspect the CPU clock / power state, unverified). Measurements with less launch overhead (e.g. CUDA graphs).
 
 ## 6. How to reproduce
