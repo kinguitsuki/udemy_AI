@@ -1,16 +1,34 @@
 🌐 **English** | [日本語](README.md)
 
-# Transformer-Based NLP Implementation
+# Reproducing and Comparing PHOTON (with a from-scratch Transformer NLP implementation)
 
-A learning project that implements the Transformer architecture from scratch in PyTorch.  
-You can study the three main families of NLP — GPT, BERT, and Seq2Seq — in a single repository.
+🌐 **English** | [日本語](README.md)
+
+A **reproduction-and-comparison study** of the hierarchical autoregressive model **PHOTON** (Ichikawa et al., ACL 2026): I re-implemented it in PyTorch from the paper and compared it with a vanilla Transformer and a Block Transformer. As the foundation, the repository also contains from-scratch Transformers (GPT, BERT, Seq2Seq).
+
+- **What I built**: PHOTON from the paper (CPU version and a simplified GPU version), compared with a vanilla Transformer and a Block Transformer on the same data and the same number of steps (training compute was not matched)
+- **Result**: the measured KV cache during generation equals the formula (1/12.8 to 1/63.4 of vanilla at a context of 8,256). **Quality is much lower than the vanilla Transformer's**
+- **Limits**: simplified models of about 1.4M–10M parameters; not the paper's scale (0.6B–1.2B) and not a reproduction of the paper's numbers. Most of the quality gap is tied to one place I implemented by my own interpretation (the level-2 decoder input); see [docs/en/photon_interpretation.md](docs/en/photon_interpretation.md)
+
+| Model (simplified GPU version, 3 seeds, 4,000 steps) | Test loss (bits / byte, lower is better) |
+|---|---|
+| Vanilla Transformer | 1.565 ± 0.048 |
+| Block Transformer (simplified) | 1.734 ± 0.011 |
+| PHOTON (level-2 input: default reading) | 3.216 ± 0.007 |
+| PHOTON (level-2 input: alternative reading) | 1.827 ± 0.002 |
 
 ## Highlight: a small-scale reproduction of PHOTON (CPU version + GPU version)
+
+<details>
+<summary>Details of the progression (CPU version → GPU runs 1–3)</summary>
 
 I implemented **PHOTON**, a hierarchical autoregressive model (Ichikawa et al., ACL 2026), in PyTorch from the paper, and compared it with a vanilla Transformer and a simplified Block Transformer using the same data and the same number of steps (training compute was not matched).
 At a context of 8,256, the KV cache during generation is 1/12.8 (HierGen) and 1/63.4 (RecGen) of the vanilla Transformer's, and the measurements equal the formula. In exchange, **quality is much lower than the vanilla Transformer's** (best validation loss 1.640 → 2.549 nats / character).
 What matched the paper's claims, what did not, and every simplification are listed in **[A Small-Scale Reproduction and Comparison of PHOTON](docs/en/photon_reproduction.md)**.
 I then ran a **simplified** GPU version: WikiText-103 (bytes), about 10M parameters, context 1,024 (first run: 7 models × one seed × 3,000 steps; second run: the 4 main models × 3 seeds × 4,000 steps). Measured KV = formula held at every point, and the quality gap remained at the larger scale (second-run test: vanilla 1.565 ± 0.048, PHOTON default 3.216 ± 0.007 bits / byte). Most of the gap is tied to a part I implemented by my own interpretation (the level-2 decoder input; with the other reading it is 1.827 ± 0.002, Block 1.734 ± 0.011). That variant keeps the KV and speed advantages with HierGen, but its quality breaks down with RecGen. In a third run (one seed) I tried 4 fixes for RecGen and could not fix the paper-style RecGen. Instead, a variant that runs the level-1 encoder only inside the meta-context (my own idea, not in the paper) keeps the global KV equal to RecGen (1/62 of vanilla) while its generation matches teacher forcing. Training up to about 200M bytes with an early-stopping rule did not meet the rule (still improving) and did not change the ranking (test: vanilla 1.357, Block 1.538, fix 1.634). Details: **[A Simplified GPU Reproduction of PHOTON](docs/en/photon_gpu_reproduction.md)**.
+
+
+</details>
 
 ![KV cache during generation (lines = formula, points = measured)](docs/img/photon_kv_memory_en.png)
 
